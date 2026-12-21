@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.amar.forcehidpi-multi</string>
+    <key>CFBundleName</key>
+    <string>ForceHiDPI-Multi</string>
+    <key>CFBundleDisplayName</key>
+    <string>ForceHiDPI-Multi</string>
+    <key>CFBundleExecutable</key>
+    <string>ForceHiDPI-Multi</string>
+    <key>ForceHiDPIUpstreamVersion</key>
+    <string>1.6.1</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>© 2026 Amar Micro Inc.</string>
+    <key>CFBundleIconFile</key>
+    <string>ForceHiDPI-Multi.icns</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>26.0</string>
+    <key>LSUIElement</key>
+    <true/>
+</dict>
+</plist>

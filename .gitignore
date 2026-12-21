@@ -1,0 +1,14 @@
+.build/
+.swiftpm/
+*.o
+.DS_Store
+*.log
+*.tmp
+*.swp
+*.bak
+.vscode/*
+!.vscode/tasks.json
+__pycache__/
+Distribution/
+/Development/
+Reviews/
