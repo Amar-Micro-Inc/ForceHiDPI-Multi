@@ -173,7 +173,7 @@ struct VirtualDisplayIdentity: Hashable {
 
 // Quartz does not expose the physical HDR switch or a virtual-only ICC setter.
 // Resolve these individually. Leave colour profiles alone when the setter is
-// missing and never issue HDR commands to a physical display.
+// missing. Physical HDR restoration is confined to a verified activation.
 private let skylight: UnsafeMutableRawPointer? = dlopen(
     "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
 
@@ -190,6 +190,12 @@ private let slIsHDR: (@convention(c) (CGDirectDisplayID) -> Bool)? =
     slFunc("SLSDisplayIsHDRModeEnabled")
 private let slSupportsHDR: (@convention(c) (CGDirectDisplayID) -> Bool)? =
     slFunc("SLSDisplaySupportsHDRMode")
+// CGConfigureDisplayMirrorOfDisplay has no HDR option. On Apple silicon the
+// observed setter takes a display ID and flag, with no reliable return status.
+// macOS may persist the change. Only replay the user's own pre-activation
+// value once. If unavailable or rejected, leave the resulting mode to macOS.
+private let slRestoreHDR: (@convention(c) (CGDirectDisplayID, Bool) -> Void)? =
+    slFunc("SLSDisplaySetHDRModeEnabled")
 private let slSetDisplayColorSpace: (@convention(c) (CGDirectDisplayID, CGColorSpace) -> CGError)? =
     slFunc("SLSSetDisplayColorSpace")
 
@@ -203,7 +209,7 @@ class DisplayManager {
     private struct MirrorPair {
         var target: DisplayTarget
         let virtual: CGVirtualDisplay
-        var follower = HDRFollower()
+        var activationHDR: ActivationHDR?
         var output: Output
         var tuning: DisplayTuning
 
@@ -533,6 +539,13 @@ class DisplayManager {
                 return
             }
         }
+        // Native preparation and even registering the first virtual source can
+        // reset another panel's HDR switch. Keep the original across retries.
+        var initialHDR: [CGDirectDisplayID: Bool] = [:]
+        for target in targets where CGDisplayIsOnline(target.displayID) != 0 &&
+            CGDisplayIsAsleep(target.displayID) == 0 {
+            initialHDR[target.displayID] = slIsHDR?(target.displayID)
+        }
         let eligible = targets.filter { nativeChoices[$0.selector] && tuning($0).allowsNative }
         let key = eligible.isEmpty || intent == .analysis ? nil :
             StartupRouting.profile(targets: targets, choices: nativeChoices, tuning: tuning)
@@ -587,7 +600,8 @@ class DisplayManager {
                 self.otherDisplays = baseline.otherDisplays(excluding: targets.map(\.displayID))
             }
             self.activateGroup(targets, eligible: attempt.nativeTargets(eligible), choices: self.nativeChoices,
-                               tuning: tuning, preferred: preferred, fallback: fallback) { [weak self] ok in
+                               tuning: tuning, preferred: preferred, fallback: fallback,
+                               initialHDR: initialHDR, restoreHDR: intent != .analysis) { [weak self] ok in
                 guard let self else { completion(false); return }
                 var verified = ok
                 if ok, let before, AnalysisBaseline.current()?.verifies(before, selected: Set(self.targetIDs),
@@ -598,6 +612,7 @@ class DisplayManager {
                     verified = false
                 }
                 if verified {
+                    self.restoreActivationHDR()
                     if let key {
                         let native = eligible.indices.filter { self.directIDs.contains(eligible[$0].displayID) }
                         if cached != Set(native) || index > 0 {
@@ -622,7 +637,8 @@ class DisplayManager {
 
     private func activateGroup(_ targets: [DisplayTarget], eligible: [DisplayTarget], choices: NativeChoices,
                                restoringHybrid: Bool = false, tuning: (DisplayTarget) -> DisplayTuning, preferred: Set<Int>?,
-                               fallback: Bool = false, completion: @escaping (Bool) -> Void) {
+                               fallback: Bool = false, initialHDR: [CGDirectDisplayID: Bool] = [:],
+                               restoreHDR: Bool = false, completion: @escaping (Bool) -> Void) {
         lastError = nil
         activeTargets = targets.map { $0.cachingName() }
         hybridActive = restoringHybrid || !eligible.isEmpty
@@ -649,7 +665,8 @@ class DisplayManager {
             return
         }
         let outputs: [Output] = mirrored.map { target in
-            Output(panelHDR: slIsHDR?(target.displayID) == true, compositeSDR: tuning(target).compositeSDR)
+            Output(panelHDR: initialHDR[target.displayID] ?? (slIsHDR?(target.displayID) == true),
+                   compositeSDR: tuning(target).compositeSDR)
         }
         for (target, output) in zip(mirrored, outputs) {
             let identity = VirtualDisplayIdentity(target: target.selector)
@@ -663,7 +680,12 @@ class DisplayManager {
                 completion(false)
                 return
             }
-            pairs.append(MirrorPair(target: target, virtual: virtual, output: output, tuning: tuning(target)))
+            var pair = MirrorPair(target: target, virtual: virtual, output: output, tuning: tuning(target))
+            if restoreHDR, let enabled = initialHDR[target.displayID],
+               target.unit != nil, !target.sharedSelector {
+                pair.activationHDR = ActivationHDR(enabled: enabled)
+            }
+            pairs.append(pair)
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
@@ -692,6 +714,10 @@ class DisplayManager {
                 return
             }
 
+            for index in pairs.indices {
+                let id = pairs[index].target.displayID
+                pairs[index].activationHDR?.mirrored(panelHDR: slIsHDR?(id))
+            }
             // Let HDR settle independently. A colour mismatch should never
             // tear down otherwise healthy desktops.
             restoreCompositingGamma()
@@ -714,6 +740,36 @@ class DisplayManager {
                     return
                 }
                 completion(true)
+            }
+        }
+    }
+
+    private func restoreActivationHDR() {
+        for index in pairs.indices {
+            let pair = pairs[index]
+            pairs[index].activationHDR = nil
+            let panel = pair.target.displayID
+            guard var state = pair.activationHDR, state.resetDuringSetup, pair.isMirroring,
+                  CGDisplayIsOnline(panel) != 0, CGDisplayIsAsleep(panel) == 0,
+                  CGDisplayMirrorsDisplay(panel) == pair.virtualID,
+                  let live = PanelIdentity.online(),
+                  live.filter({ $0.selector == pair.target.selector }) == [pair.target.identity],
+                  let enabled = state.takeRestore(panelHDR: slIsHDR?(panel),
+                                                  sourceHDR: slIsHDR?(pair.virtualID),
+                                                  supported: slSupportsHDR?(panel) == true) else { continue }
+            guard let slRestoreHDR else {
+                log("HDR restoration unavailable for \(pair.target.selector.logModel)")
+                continue
+            }
+            log("Restoring pre-activation HDR on \(pair.target.selector.logModel): \(enabled)")
+            slRestoreHDR(panel, enabled)
+            // Read back only. Never issue a delayed write over a user change.
+            let source = pair.virtualID
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, self.pairs.contains(where: {
+                    $0.virtualID == source && $0.target.displayID == panel && $0.isMirroring
+                }) else { return }
+                self.log("HDR restoration on display \(panel): \(slIsHDR?(panel) == enabled ? "confirmed" : "unconfirmed")")
             }
         }
     }
@@ -883,58 +939,7 @@ class DisplayManager {
         CGSetDisplayTransferByFormula(id, 0, 1, 1, 0, 1, 1, 0, 1, 1)
     }
 
-    /// Called on the main thread. Direct desktops are entirely managed by macOS.
-    func pendingHDRChange() -> (selector: DisplaySelector, hdr: Bool)? {
-        for i in pairs.indices {
-            let pair = pairs[i]
-            guard pair.isMirroring, CGDisplayIsOnline(pair.target.displayID) != 0,
-                  CGDisplayIsAsleep(pair.target.displayID) == 0 else {
-                pairs[i].follower = HDRFollower()
-                continue
-            }
-            let panel = slIsHDR?(pair.target.displayID)
-            let source = slIsHDR?(pair.virtualID)
-            guard let panel, let source else {
-                pairs[i].follower = HDRFollower()
-                continue
-            }
-            let desired = Output(panelHDR: panel, compositeSDR: pair.tuning.compositeSDR)
-            if (desired != pair.output || !desired.accepts(sourceHDR: source)) && !allDesktopsReady {
-                continue
-            }
-            if pairs[i].follower.next(panelHDR: panel, sourceHDR: source, current: pair.output,
-                                      compositeSDR: pair.tuning.compositeSDR) != nil {
-                return (pair.target.selector, panel)
-            }
-        }
-        return nil
-    }
-
-    @MainActor
-    func followPanelHDR(_ selector: DisplaySelector, hdr: Bool) async -> Bool {
-        guard let index = pairs.firstIndex(where: { $0.target.selector == selector }),
-              allDesktopsReady else { return false }
-        let pair = pairs[index]
-        guard slIsHDR?(pair.target.displayID) == hdr else {
-            pairs[index].follower = HDRFollower()
-            return false
-        }
-        let desired = Output(panelHDR: hdr, compositeSDR: pair.tuning.compositeSDR)
-        log("Following macOS on \(selector.logModel): \(desired)")
-        let success = await updateSource(at: index, tuning: pair.tuning, output: desired)
-        if !success, pairs.indices.contains(index), pairs[index].virtualID == pair.virtualID {
-            // Keep the last confirmed intent. The source can still settle late.
-            // Never force a physical HDR change or apply SDR gamma to an HDR panel.
-            pairs[index].output = pair.output
-            pairs[index].follower.failed()
-            restoreCompositingGamma()
-            log("Could not confirm virtual output for \(selector.logModel). Leaving panel untouched.")
-        }
-        return success
-    }
-
-    // The private HDR setter has no verified persistence contract. Only
-    // observe the result of applying the virtual mode. Leave HDR to macOS.
+    // Explicit scale and refresh changes only read the physical HDR setting.
     private func confirmedHDR(for pair: MirrorPair) -> Bool {
         pair.output != .nativeHDR || (slIsHDR?(pair.target.displayID) == true &&
             slIsHDR?(pair.virtualID) == true)

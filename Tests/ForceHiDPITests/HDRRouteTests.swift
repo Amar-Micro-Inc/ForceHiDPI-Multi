@@ -2,59 +2,63 @@ import XCTest
 @testable import ForceHiDPI
 
 final class HDRRouteTests: XCTestCase {
-    func testOneDelayedRetryAfterFailure() {
-        var follower = HDRFollower()
-        let start = ContinuousClock.now
-        func sample(_ seconds: Int) -> VirtualOutput? {
-            follower.next(panelHDR: true, sourceHDR: false, current: .sdr, compositeSDR: false,
-                          now: start.advanced(by: .seconds(seconds)))
-        }
-        XCTAssertNil(sample(0))
-        XCTAssertEqual(sample(1), .nativeHDR)
-        follower.failed(at: start.advanced(by: .seconds(1)))
-        XCTAssertNil(sample(10))
-        XCTAssertEqual(sample(11), .nativeHDR)
-        follower.failed(at: start.advanced(by: .seconds(11)))
-        XCTAssertNil(sample(30))
-        XCTAssertNil(sample(60))
+
+    func testMirrorResetIsRestoredOnlyOnce() {
+        var lg = ActivationHDR(enabled: true)
+        lg.mirrored(panelHDR: false)
+        XCTAssertEqual(lg.takeRestore(panelHDR: false, sourceHDR: true, supported: true), true)
+        XCTAssertNil(lg.takeRestore(panelHDR: false, sourceHDR: true, supported: true))
     }
 
-    func testOnlyMismatchedSourceChangesOnce() {
-        var left = HDRFollower()
-        var right = HDRFollower()
-        for sample in 1...5 {
-            XCTAssertEqual(left.next(panelHDR: false, sourceHDR: true, current: .nativeHDR,
-                                     compositeSDR: false), sample == 2 ? .sdr : nil)
-            XCTAssertNil(right.next(panelHDR: true, sourceHDR: true, current: .nativeHDR, compositeSDR: false))
-        }
+    func testTwoPanelsKeepIndependentSettings() {
+        var hdr = ActivationHDR(enabled: true)
+        var sdr = ActivationHDR(enabled: false)
+        hdr.mirrored(panelHDR: false)
+        sdr.mirrored(panelHDR: true)
+        XCTAssertEqual(sdr.takeRestore(panelHDR: true, sourceHDR: true, supported: true), false)
+        XCTAssertEqual(hdr.takeRestore(panelHDR: false, sourceHDR: true, supported: true), true)
     }
 
-    func testTransientAndUnknownSamplesDoNotChangeMode() {
-        var follower = HDRFollower()
-        for panel in [false, nil, false, true, false] {
-            XCTAssertNil(follower.next(panelHDR: panel, sourceHDR: true, current: .nativeHDR, compositeSDR: false))
-        }
-        XCTAssertNil(follower.next(panelHDR: false, sourceHDR: nil, current: .nativeHDR, compositeSDR: false))
-    }
-
-    func testCompositingPreferenceSurvivesRoundTrip() {
-        var follower = HDRFollower()
-        for hdr in [true, false, true] {
-            let old: VirtualOutput = hdr ? .sdrWith16BitCompositing : .nativeHDR
-            let new: VirtualOutput = hdr ? .nativeHDR : .sdrWith16BitCompositing
-            for sample in 1...2 {
-                XCTAssertEqual(follower.next(panelHDR: hdr, sourceHDR: true, current: old,
-                                             compositeSDR: true), sample == 2 ? new : nil)
+    func testNoRestorationWithoutConfirmedMirrorReset() {
+        for initial in [true, false] {
+            for sample in [initial, nil] {
+                var panel = ActivationHDR(enabled: initial)
+                panel.mirrored(panelHDR: sample)
+                XCTAssertNil(panel.takeRestore(panelHDR: !initial, sourceHDR: true, supported: true))
             }
-            XCTAssertNil(follower.next(panelHDR: hdr, sourceHDR: true, current: new, compositeSDR: true))
+            var recovered = ActivationHDR(enabled: initial)
+            recovered.mirrored(panelHDR: !initial)
+            XCTAssertNil(recovered.takeRestore(panelHDR: initial, sourceHDR: true, supported: true))
         }
     }
 
-    func testSourceDriftDespiteMatchingCachedMode() {
-        var follower = HDRFollower()
-        for sample in 1...2 {
-            XCTAssertEqual(follower.next(panelHDR: true, sourceHDR: false, current: .nativeHDR,
-                                         compositeSDR: false), sample == 2 ? .nativeHDR : nil)
+    func testUnsafeOrUnavailableReadingsCannotEnableHDR() {
+        for (panel, source, supported): (Bool?, Bool?, Bool) in [
+            (nil, true, true), (false, nil, true),
+            (false, false, true), (false, true, false)
+        ] {
+            var state = ActivationHDR(enabled: true)
+            state.mirrored(panelHDR: false)
+            XCTAssertNil(state.takeRestore(panelHDR: panel, sourceHDR: source, supported: supported))
+            XCTAssertNil(state.takeRestore(panelHDR: false, sourceHDR: true, supported: true))
+        }
+    }
+
+    func testMissingSourceReadingCannotDisableHDR() {
+        var state = ActivationHDR(enabled: false)
+        state.mirrored(panelHDR: true)
+        XCTAssertNil(state.takeRestore(panelHDR: true, sourceHDR: nil, supported: true))
+    }
+
+    func testPhysicalHDROverridesSDRCompositingAtActivation() {
+        for composite in [false, true] {
+            let mode = VirtualOutput(panelHDR: true, compositeSDR: composite)
+            XCTAssertEqual(mode, .nativeHDR)
+            XCTAssertEqual(mode.accepts(sourceHDR: true), true)
+            XCTAssertEqual(mode.accepts(sourceHDR: false), false)
+            XCTAssertEqual(mode.accepts(sourceHDR: nil), false)
+            XCTAssertEqual(VirtualOutput(panelHDR: false, compositeSDR: composite),
+                           composite ? .sdrWith16BitCompositing : .sdr)
         }
     }
 }

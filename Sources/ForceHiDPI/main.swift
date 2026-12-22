@@ -157,10 +157,7 @@ app.run()
     private var brightnessUpHotKey: HotKey?
     private var brightnessDownHotKey: HotKey?
     private var shortcutWindowController: ShortcutWindowController?
-    private var isActive = false {
-        didSet { if isActive != oldValue { updateHDRTimer() } }
-    }
-    private var hdrTimer: Timer?
+    private var isActive = false
     private var isActivating = false {
         didSet {
             if isActivating {
@@ -607,8 +604,6 @@ app.run()
                     WindowPlacement.report("Timed out waiting for physical window positions to settle")
                 }
                 if self.quitAfterRestore {
-                    if verified { snapshot.saveForRelaunch() }
-                    else { WindowPlacement.clearSavedLayout() }
                     NSApp.reply(toApplicationShouldTerminate: true)
                 }
             }
@@ -879,7 +874,7 @@ app.run()
         }
     }
 
-    /// Display sleep/wake can reset gamma tables and colour profiles, and
+    /// Display sleep/wake can reset colour profiles, and
     /// IORegistry paths shuffle across sleep/wake on some docks, so re-apply
     /// the profile and re-resolve the IOAVService for the (possibly new) target.
     private func reapplyDisplaySettings() {
@@ -1840,7 +1835,6 @@ app.run()
             pendingWindowRestore?.cancel()
             pendingWindowRestore = nil
             permissionRequestDeadline = nil
-            WindowPlacement.clearSavedLayout()
         }
         savePrefs()
         rebuildMenu()
@@ -1951,7 +1945,9 @@ app.run()
                 snapshot.keepingWindowsUnmoved(since: $0, physicalIDsByVirtualID: mapping)
             } ?? snapshot
             if manager.allDesktopsReady && positions.restore(physicalIDsByVirtualID: mapping) {
-                if afterActivation { WindowPlacement.clearSavedLayout() }
+                if afterActivation {
+                    recheckWindowPanels(positions, mapping: mapping)
+                }
             } else if attempts > 1 {
                 scheduleWindowRestore(snapshot, mapping: mapping, afterActivation: afterActivation,
                                       attempts: attempts - 1, permissionDeadline: permissionDeadline,
@@ -1964,6 +1960,22 @@ app.run()
         // Let WindowServer publish all screens, then give the system prompt time if needed.
         let delay: TimeInterval = permissionBaseline == nil ? Self.windowSettleDelay : 1.5
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func recheckWindowPanels(_ positions: WindowPlacement,
+                                     mapping: [CGDirectDisplayID: CGDirectDisplayID]) {
+        let started = ProcessInfo.processInfo.systemUptime
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            pendingWindowRestore = nil
+            guard isActive, !isActivating, !quitAfterRestore, preserveWindowPositions,
+                  manager.physicalIDsByVirtualID == mapping, manager.allDesktopsReady,
+                  CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDragged)
+                      >= ProcessInfo.processInfo.systemUptime - started else { return }
+            _ = positions.restore(physicalIDsByVirtualID: mapping, wrongPanelOnly: true)
+        }
+        pendingWindowRestore = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.windowSettleDelay, execute: work)
     }
 
     private func activate(restoring snapshot: WindowPlacement? = nil, automatic: Bool = true) {
@@ -1982,8 +1994,9 @@ app.run()
         cancelTargetLoss()
         isActivating = true
         let startingDisplays = onlineDisplays
-        let beforeActivation = snapshot ?? captureWindowPositions()
-        let windowPositions = snapshot ?? beforeActivation?.applyingQuitLayout()
+        // A rebuild captures immediately before tearing down its current mirrors.
+        // For a new activation, use only the windows visible right now.
+        let windowPositions = snapshot ?? captureWindowPositions()
         setStatusIcon(.activating)
         rebuildMenu()
         manager.activate(defaults: defaults, overrides: overrides, approval: activationApproval,
@@ -2012,8 +2025,7 @@ app.run()
                 self.rememberDisplaySetup(.reverted)
             }
             let finish = { [weak self] in
-                self?.finishActivation(success, confirm: confirm, beforeActivation: beforeActivation,
-                                       windowPositions: windowPositions)
+                self?.finishActivation(success, confirm: confirm, windowPositions: windowPositions)
             }
             // The modal alert blocks main-queue restores. Let WindowServer settle
             // before presenting it, but never wait for an Accessibility grant.
@@ -2025,8 +2037,7 @@ app.run()
         }
     }
 
-    private func finishActivation(_ success: Bool, confirm: Bool, beforeActivation: WindowPlacement?,
-                                  windowPositions: WindowPlacement?) {
+    private func finishActivation(_ success: Bool, confirm: Bool, windowPositions: WindowPlacement?) {
         var previewed = false
         if confirm {
             let decision = DisplayConfirmation.review(restoreWindows: {
@@ -2042,7 +2053,7 @@ app.run()
                 manuallyDeactivated = true
                 suspendedForApp = false
                 isActive = false
-                deactivateRestoring(beforeActivation)
+                deactivateRestoring(windowPositions)
                 isActivating = false
                 suspendWhenActivated = false
                 appTriggers.acknowledgeHolds()
@@ -2051,10 +2062,8 @@ app.run()
                 return
             }
             rememberDisplaySetup(.accepted)
-            // Keep any manual adjustments made during the trial. Revert must
-            // retain the saved layout and use the separate pre-switch snapshot.
+            // Keep any manual adjustments made during the trial.
             previewed = restored
-            if restored { WindowPlacement.clearSavedLayout() }
         }
         isActivating = false
         isActive = success
@@ -2151,27 +2160,8 @@ app.run()
         }
     }
 
-    private func updateHDRTimer() {
-        hdrTimer?.invalidate()
-        hdrTimer = nil
-        guard isActive, !manager.virtualTargets.isEmpty else { return }
-        // A physical HDR toggle can leave the mirrored desktop geometry unchanged.
-        hdrTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.followSystemHDR() }
-        }
-        hdrTimer?.tolerance = 0.3
-    }
-
-    private func followSystemHDR() {
-        guard isActive, !isActivating, targetLossStartedAt == nil,
-              let change = manager.pendingHDRChange() else { return }
-        changeDisplaySetting("virtual colour mode", automatic: true) {
-            await self.manager.followPanelHDR(change.selector, hdr: change.hdr)
-        }
-    }
-
     private func changeDisplaySetting(_ title: String, resizing panel: CGDirectDisplayID? = nil,
-                                      automatic: Bool = false, apply: @escaping @MainActor () async -> Bool) {
+                                      apply: @escaping @MainActor () async -> Bool) {
         guard isActive, !isActivating, targetLossStartedAt == nil else { return }
         let windows = panel.flatMap { captureWindowPositions(onlyOn: $0) }
         isActivating = true
@@ -2201,7 +2191,7 @@ app.run()
             rebuildMenu()
             restoreWindowPositions(windows)
             if manager.findTargets() == nil { beginTargetLoss() }
-            if !success && !automatic {
+            if !success {
                 let alert = NSAlert()
                 alert.messageText = "Could not change \(title)"
                 alert.informativeText = "macOS did not confirm the requested mode. Check Displays for the current settings."
@@ -2732,7 +2722,7 @@ private extension AppDelegate {
             trialNotice = restored ? "Couldn’t add a monitor. Previous desktops restored." :
                 "Couldn’t restore the previous desktops. Check macOS Displays."
             if let reason = activationFailure { reportFailure(reason, alert: manual) }
-            finishActivation(restored, confirm: false, beforeActivation: windows, windowPositions: windows)
+            finishActivation(restored, confirm: false, windowPositions: windows)
         }
     }
 

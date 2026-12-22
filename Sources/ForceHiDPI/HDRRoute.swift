@@ -16,38 +16,23 @@ enum VirtualOutput: Equatable {
     }
 }
 
-/// Wait for two consistent samples and avoid repeating rejected mode changes.
-struct HDRFollower {
-    private var pending: VirtualOutput?
-    private var attempted: VirtualOutput?
+/// One transaction, from before native routing through the final mirror commit.
+/// A change during setup is distinct from a later edit in System Settings.
+struct ActivationHDR {
+    let enabled: Bool
+    private(set) var resetDuringSetup = false
 
-    private var retryAt: ContinuousClock.Instant?
-    private var retried = false
+    init(enabled: Bool) { self.enabled = enabled }
 
-    mutating func failed(at now: ContinuousClock.Instant = .now) {
-        if !retried { retryAt = now.advanced(by: .seconds(10)) }
+    mutating func mirrored(panelHDR: Bool?) {
+        resetDuringSetup = panelHDR == !enabled
     }
 
-    mutating func next(panelHDR: Bool?, sourceHDR: Bool?, current: VirtualOutput,
-                       compositeSDR: Bool, now: ContinuousClock.Instant = .now) -> VirtualOutput? {
-        guard let panelHDR, sourceHDR != nil else {
-            pending = nil
-            return nil
-        }
-        let desired = VirtualOutput(panelHDR: panelHDR, compositeSDR: compositeSDR)
-        guard desired != current || !desired.accepts(sourceHDR: sourceHDR) else {
-            self = HDRFollower()
-            return nil
-        }
-        if let attempted, attempted != desired { self = HDRFollower() }
-        if let retryAt, now >= retryAt, pending == desired {
-            self.retryAt = nil
-            retried = true
-            attempted = nil
-        }
-        defer { pending = desired }
-        guard pending == desired, attempted == nil else { return nil }
-        attempted = desired
-        return desired
+    mutating func takeRestore(panelHDR: Bool?, sourceHDR: Bool?, supported: Bool) -> Bool? {
+        defer { resetDuringSetup = false }
+        guard resetDuringSetup, supported, panelHDR == !enabled, let sourceHDR else { return nil }
+        // Only restore physical HDR when the virtual source is ready for HDR.
+        if enabled && !sourceHDR { return nil }
+        return enabled
     }
 }

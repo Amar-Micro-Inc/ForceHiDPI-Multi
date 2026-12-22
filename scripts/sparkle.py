@@ -13,7 +13,9 @@ from urllib.parse import urlsplit
 VERSION = "2.11.0"
 SHA256 = "34940e60a4f8a0b1c3bcbb8a6ecc15a0708b55d0b667e9a3bfc732df354bb89e"
 URL = f"https://github.com/sparkle-project/Sparkle/releases/download/{VERSION}/Sparkle-{VERSION}.tar.xz"
-SDK = Path(".build") / f"Sparkle-{VERSION}"
+
+# Cloud sync can strip framework symlinks and tool execute bits.
+SDK = Path.home() / "Library/Caches/ForceHiDPI/SDKs" / f"Sparkle-{VERSION}"
 
 
 def settings(feed, key):
@@ -33,7 +35,7 @@ def settings(feed, key):
 def fetch():
     if SDK.is_dir():
         return
-    SDK.parent.mkdir(exist_ok=True)
+    SDK.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=SDK.parent) as stage:
         archive = Path(stage) / "release.tar.xz"
         subprocess.run(["/usr/bin/curl", "--proto", "=https", "-fsSL", URL, "-o", archive], check=True)

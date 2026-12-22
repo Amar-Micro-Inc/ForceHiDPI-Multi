@@ -11,7 +11,7 @@ func wordmark(x: CGFloat, y: CGFloat, width: CGFloat) {
     publisher.draw(in: NSRect(x: x, y: y, width: width, height: height))
 }
 
-let work = ".build/artwork"
+let work = CommandLine.arguments.dropFirst().first ?? ".build/artwork"
 let icons = "\(work)/Multi.iconset"
 try FileManager.default.createDirectory(atPath: icons, withIntermediateDirectories: true)
 

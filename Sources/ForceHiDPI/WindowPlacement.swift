@@ -46,25 +46,24 @@ struct WindowPlacement {
         }
     }
 
-    struct WindowID: Codable, Hashable {
+    private struct WindowID: Hashable {
         let pid: pid_t
         let appLaunchDate: Date
         let windowID: CGWindowID
     }
 
-    struct Position: Codable {
+    struct Position {
         let physicalKey: String
         let offset: CGPoint
         let size: CGSize
-        // Relative to the physical desktop's top left. Older snapshots omit this.
-        let usable: CGRect?
+        // Relative to the physical desktop's top left at capture time.
+        let usable: CGRect
 
-        func restoredOrigin(on screen: CGRect, visible: CGRect, currentSize: CGSize) -> CGPoint {
+        func restoredOrigin(visible: CGRect, currentSize: CGSize) -> CGPoint {
             // Preserve the top-left point as a fraction of the usable desktop.
             // Subtracting window size before scaling magnifies small shifts for
             // nearly full-screen windows. Use the live size only to keep them in bounds.
-            let destination = visible.offsetBy(dx: -screen.minX, dy: -screen.minY)
-            let source = usable ?? destination  // Older snapshots stored only offsets.
+            let source = usable
 
             func distance(_ value: CGFloat, from old: CGFloat, to new: CGFloat, size: CGFloat) -> CGFloat {
                 let scaled = old > 0 && old != new ? (value * new / old).rounded() : value
@@ -78,42 +77,24 @@ struct WindowPlacement {
 
         func landed(_ frame: CGRect, on desktop: Desktop) -> Bool {
             guard physicalKey == desktop.physicalKey else { return false }
-            let goal = restoredOrigin(on: desktop.frame, visible: desktop.visibleFrame, currentSize: frame.size)
+            let goal = restoredOrigin(visible: desktop.visibleFrame, currentSize: frame.size)
             return abs(frame.minX - goal.x) <= 0.5 && abs(frame.minY - goal.y) <= 0.5
+        }
+
+        func destination(for frame: CGRect, on desktops: [Desktop], wrongPanelOnly: Bool) -> CGPoint? {
+            let targets = desktops.filter { $0.physicalKey == physicalKey }
+            guard targets.count == 1, let desktop = targets.first, !landed(frame, on: desktop) else { return nil }
+            // The second pass only repairs a late move to another display.
+            if wrongPanelOnly, WindowPlacement.position(of: frame, on: desktops)?.physicalKey == physicalKey {
+                return nil
+            }
+            return restoredOrigin(visible: desktop.visibleFrame, currentSize: frame.size)
         }
 
         func matches(_ other: Position) -> Bool {
             physicalKey == other.physicalKey &&
                 abs(offset.x - other.offset.x) <= 2 && abs(offset.y - other.offset.y) <= 2 &&
                 abs(size.width - other.size.width) <= 2 && abs(size.height - other.size.height) <= 2
-        }
-    }
-
-    struct SavedWindow: Codable {
-        let id: WindowID
-        let position: Position
-        let afterQuit: Position
-    }
-
-    // Older builds saved an unversioned array using free-space weighting.
-    // A window clamped against an edge can match its quit position even when
-    // that old HiDPI position is wrong. Start from live geometry in that case.
-    struct SavedLayout: Codable {
-        enum Method: String, Codable { case proportionalTopLeft }
-        let method: Method
-        let windows: [WindowID: SavedWindow]
-
-        init(windows: [SavedWindow]) {
-            method = .proportionalTopLeft
-            self.windows = Dictionary(windows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        }
-
-        func activationPosition(for id: WindowID, live: Position) -> Position {
-            guard let entry = windows[id], entry.id == id,
-                  entry.position.physicalKey == live.physicalKey,
-                  entry.afterQuit.usable == live.usable,
-                  live.matches(entry.afterQuit) else { return live }
-            return entry.position
         }
     }
 
@@ -129,9 +110,6 @@ struct WindowPlacement {
         logger.notice("\(message, privacy: .public)")
     }
 
-    private static let snapshotURL = URL.applicationSupportDirectory
-        .appendingPathComponent("ForceHiDPI-Multi/Window Positions.plist")
-
     private typealias GetWindowID = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
 
     // Public AX has no WindowServer ID. Match AX elements to WindowServer's geometry without guessing by title
@@ -145,10 +123,6 @@ struct WindowPlacement {
     private let windows: [Window]
 
     static var isAllowed: Bool { AXIsProcessTrusted() }
-
-    static func clearSavedLayout() {
-        try? FileManager.default.removeItem(at: snapshotURL)
-    }
 
     static func requestAccess() {
         let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
@@ -190,41 +164,6 @@ struct WindowPlacement {
         })
     }
 
-    func saveForRelaunch() {
-        let desktops = Self.currentDesktops(physicalIDsByVirtualID: [:])
-        let frames = Self.windowFrames(options: [.optionOnScreenOnly, .excludeDesktopElements])
-        let saved = windows.compactMap { window -> SavedWindow? in
-            guard let frame = frames[window.id.windowID], frame.pid == window.id.pid,
-                  let desktop = desktops.first(where: { $0.physicalKey == window.position.physicalKey }),
-                  window.position.landed(frame.bounds, on: desktop),
-                  let baseline = Self.position(of: frame.bounds, on: desktops),
-                  baseline.physicalKey == desktop.physicalKey else { return nil }
-            return SavedWindow(id: window.id, position: window.position, afterQuit: baseline)
-        }
-        guard !saved.isEmpty else {
-            Self.clearSavedLayout()
-            return
-        }
-        do {
-            try FileManager.default.createDirectory(at: Self.snapshotURL.deletingLastPathComponent(),
-                                                     withIntermediateDirectories: true)
-            let layout = SavedLayout(windows: saved)
-            try PropertyListEncoder().encode(layout).write(to: Self.snapshotURL, options: .atomic)
-            Self.report("Saved positions for \(saved.count) window(s) for the next launch")
-        } catch {
-            print("warning: could not save window positions: \(error.localizedDescription)")
-        }
-    }
-
-    /// Never replay windows that were not captured now.
-    func applyingQuitLayout() -> Self {
-        guard let data = try? Data(contentsOf: Self.snapshotURL),
-              let layout = try? PropertyListDecoder().decode(SavedLayout.self, from: data) else { return self }
-        return Self(windows: windows.map { window in
-            Window(id: window.id, position: layout.activationPosition(for: window.id, live: window.position))
-        })
-    }
-
     func pollAfterDeactivation(_ state: inout PhysicalRestore) -> Bool {
         let desktops = Self.currentDesktops(physicalIDsByVirtualID: [:])
         return state.poll(desktops: desktops) {
@@ -232,24 +171,24 @@ struct WindowPlacement {
         }
     }
 
-    func restore(physicalIDsByVirtualID: [CGDirectDisplayID: CGDirectDisplayID]) -> Bool {
+    func restore(physicalIDsByVirtualID: [CGDirectDisplayID: CGDirectDisplayID],
+                 wrongPanelOnly: Bool = false) -> Bool {
         guard Self.isAllowed else { return false }
         let desktops = Self.currentDesktops(physicalIDsByVirtualID: physicalIDsByVirtualID)
         guard !desktops.isEmpty, Set(physicalIDsByVirtualID.keys).isSubset(of: Set(desktops.map(\.id)))
         else { return false }
-        return restore(on: desktops, verify: false)
+        return restore(on: desktops, verify: false, wrongPanelOnly: wrongPanelOnly)
     }
 
-    private func restore(on desktops: [Desktop], verify: Bool) -> Bool {
+    private func restore(on desktops: [Desktop], verify: Bool, wrongPanelOnly: Bool = false) -> Bool {
         let frames = Self.windowFrames(options: [.excludeDesktopElements])
         // Most windows already match. Check geometry before asking other
         // processes for AX elements, especially during the verification pass.
         let pending = windows.compactMap { window -> (WindowID, CGPoint)? in
-            guard let desktop = desktops.first(where: { $0.physicalKey == window.position.physicalKey }),
-                  let frame = frames[window.id.windowID], frame.pid == window.id.pid,
-                  !window.position.landed(frame.bounds, on: desktop) else { return nil }
-            return (window.id, window.position.restoredOrigin(on: desktop.frame, visible: desktop.visibleFrame,
-                                                              currentSize: frame.bounds.size))
+            guard let frame = frames[window.id.windowID], frame.pid == window.id.pid,
+                  let goal = window.position.destination(for: frame.bounds, on: desktops,
+                                                         wrongPanelOnly: wrongPanelOnly) else { return nil }
+            return (window.id, goal)
         }
         guard !pending.isEmpty else { return true }
         let ids = Set(pending.map { $0.0 })
@@ -282,7 +221,7 @@ struct WindowPlacement {
         return !verify || !needsReadback
     }
 
-    private static func position(of frame: CGRect, on desktops: [Desktop]) -> Position? {
+    static func position(of frame: CGRect, on desktops: [Desktop]) -> Position? {
         let centre = CGPoint(x: frame.midX, y: frame.midY)
         let desktop = desktops.first { $0.frame.contains(centre) } ?? desktops.max {
             overlap(frame, $0.frame) < overlap(frame, $1.frame)
