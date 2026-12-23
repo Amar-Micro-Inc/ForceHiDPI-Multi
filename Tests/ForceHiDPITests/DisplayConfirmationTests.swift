@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import ForceHiDPI
 
@@ -26,10 +27,30 @@ final class DisplayConfirmationTests: XCTestCase {
         }
     }
 
+    @MainActor func testPopupLevelsAndRepositioning() throws {
+        _ = NSApplication.shared
+        let visible = try XCTUnwrap(NSScreen.screens.first?.visibleFrame)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 180),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        PopupPresentation.configure(window)
+        XCTAssertEqual(window.level, .floating)
+        window.setFrameOrigin(visible.origin)
+        PopupPresentation.center(window)
+        XCTAssertEqual(window.frame.midX, visible.midX, accuracy: 0.5)
+        XCTAssertEqual(window.frame.midY, visible.midY, accuracy: 0.5)
+
+        let prompt = DisplayTrialPrompt(restoringGroup: false)
+        PopupPresentation.configure(prompt.window, modal: true)
+        XCTAssertEqual(prompt.window.level, .modalPanel)
+        XCTAssertFalse(prompt.window.hidesOnDeactivate)
+        XCTAssertTrue(prompt.window.collectionBehavior.contains(.moveToActiveSpace))
+        XCTAssertTrue(prompt.window.collectionBehavior.contains(.fullScreenAuxiliary))
+    }
+
     func testTrialCentersOnVisibleFrameAfterScreenChange() {
         for screen in [CGRect(x: -3840, y: 44, width: 3840, height: 2087),
                        CGRect(x: 0, y: 0, width: 640, height: 450)] {
-            let frame = DisplayTrialPrompt.centered(CGSize(width: 608, height: 340), in: screen)
+            let frame = PopupPresentation.centered(CGSize(width: 608, height: 340), in: screen)
             XCTAssertTrue(screen.contains(frame))
             XCTAssertEqual(frame.midX, screen.midX, accuracy: 0.5)
             XCTAssertEqual(frame.midY, screen.midY, accuracy: 0.5)

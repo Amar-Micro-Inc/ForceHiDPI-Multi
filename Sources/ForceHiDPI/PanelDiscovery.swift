@@ -60,6 +60,8 @@ struct PanelSnapshot: Equatable {
     // These are candidates for explicit trials only. Never feed them to
     // automatic selection, native routing or the existing 4K fallback.
     let trialSizes: [PanelSize]
+    // Captured before mirroring. Synthetic mirror modes must never expand this list.
+    var directRates: [Double] = []
 
     static func capture(native: [PanelSize], preferred: PanelSize?, framebuffer: PanelSize?,
                         fallback4K: Bool, hz: Double?, rotation: Double, mirrored: Bool, estimate: PanelSize? = nil) -> Self {
@@ -120,6 +122,169 @@ struct PanelSnapshot: Equatable {
     }
 }
 
+/// Diagnostic evidence only. Neither a timing nor an HDR flag grants permission
+/// to change the physical mode. Keep identifiers and raw dictionaries out of reports.
+struct PanelCapabilities: Codable, Equatable {
+    struct RangeHz: Codable, Equatable {
+        let low: Double
+        let high: Double
+
+        init?(_ low: Double, _ high: Double) {
+            guard low.isFinite, high.isFinite, low > 0, high > low, high < 10_000 else { return nil }
+            self.low = low
+            self.high = high
+        }
+
+        var text: String { "\(formatHz(low))–\(formatHz(high)) Hz" }
+    }
+
+    var timingWidth: Int?
+    var timingHeight: Int?
+    var timings: [Double] = []
+    var listed: [Double] = []
+    var variable: Bool?
+    var variableRange: RangeHz?
+    var screenRange: RangeHz?
+    var fixedIntervalHz: Double?
+    var hdrSupported: Bool?
+    var hdrEnabled: Bool?
+    var pq: Bool?
+    var hlg: Bool?
+    var mirrored = false
+    var sourceHDR: Bool?
+    var sourceHz: Double?
+    var reportedHz: Double?
+    var currentEDR: Double?
+    var potentialEDR: Double?
+
+    static func formatHz(_ hz: Double) -> String {
+        hz.formatted(.number.precision(.fractionLength(0...2)))
+    }
+
+    // There is no public list of the physical VRR ranges or wire timings.
+    // On Apple silicon the optional framebuffer values use 16.16 Hz. Keep
+    // these advisory, separate from Quartz rates and never infer active VRR.
+    static func decode(_ record: [String: Any]?, size: PanelSize?) -> Self {
+        // CFNumber bridges to several Swift integer widths. Reject
+        // negative, fractional and out-of-range values before conversion.
+        func unsigned(_ value: Any?) -> UInt32? {
+            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+            return UInt32(exactly: number.doubleValue)
+        }
+        var result = Self()
+        guard let record else { return result }
+        result.variable = record["SupportsVariableRefreshRate"] as? Bool
+        if result.variable == true,
+           let min = unsigned(record["MinimumVariableRefreshRate"]),
+           let max = unsigned(record["MaximumVariableRefreshRate"]) {
+            result.variableRange = RangeHz(Double(min) / 65536, Double(max) / 65536)
+        }
+        result.pq = record["SupportsPQEOTF"] as? Bool
+        result.hlg = record["SupportsHLGEOTF"] as? Bool
+        guard let size, let elements = record["TimingElements"] as? [[String: Any]] else { return result }
+        var rates = Set<Double>()
+        for timing in elements {
+            guard timing["IsVirtual"] as? Bool == false, timing["IsInterlaced"] as? Bool == false,
+                  let horizontal = timing["HorizontalAttributes"] as? [String: Any],
+                  let vertical = timing["VerticalAttributes"] as? [String: Any],
+                  unsigned(horizontal["Active"]).map(Int.init) == size.width,
+                  unsigned(vertical["Active"]).map(Int.init) == size.height,
+                  let raw = unsigned(vertical["PreciseSyncRate"] ?? vertical["SyncRate"]) else { continue }
+            let hz = Double(raw) / 65536
+            if hz > 0 && hz < 10_000 { rates.insert(hz) }
+        }
+        result.timingWidth = size.width
+        result.timingHeight = size.height
+        result.timings = rates.sorted()
+        return result
+    }
+
+    static func read(_ panel: PanelIdentity, size: PanelSize?, records: [[String: Any]]) -> Self {
+        let id = panel.id
+        let mirrored = CGDisplayIsInMirrorSet(id) != 0
+        let record = PanelAttributes.match(panel.selector, records: records)
+        let rotation = CGDisplayRotation(id)
+        func oriented(_ size: PanelSize) -> PanelSize {
+            rotation == 90 || rotation == 270 ? PanelSize(width: size.height, height: size.width) : size
+        }
+        let physical = PanelSize.framebuffer(record) ?? size.map(oriented)
+        var result = decode(record, size: physical)
+        result.mirrored = mirrored
+        result.hdrSupported = DisplayManager.panelSupportsHDR(id)
+        result.hdrEnabled = DisplayManager.panelHDR(id)
+        result.reportedHz = DesktopMode.current(id)?.hz
+        let source = CGDisplayMirrorsDisplay(id)
+        if source != 0 && source != id {
+            result.sourceHDR = DisplayManager.panelHDR(source)
+            result.sourceHz = DesktopMode.current(source)?.hz
+        }
+        if !mirrored, let size = size ?? physical.map(oriented) {
+            let options = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
+            let modes = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode] ?? []
+            result.listed = listedRates(modes.filter { $0.isUsableForDesktopGUI() }.map(DesktopMode.from), size: size)
+        }
+        // NSScreen represents the drawing surface. In a mirror it describes
+        // the source, so never attribute its refresh interval to the panel.
+        if let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == (source == 0 ? id : source)
+        }) {
+            if !mirrored, screen.minimumRefreshInterval > 0, screen.maximumRefreshInterval > 0 {
+                let low = 1 / screen.maximumRefreshInterval
+                let high = 1 / screen.minimumRefreshInterval
+                if low == high, high.isFinite, high > 0 { result.fixedIntervalHz = high }
+                else { result.screenRange = RangeHz(low, high) }
+            }
+            result.currentEDR = Double(screen.maximumExtendedDynamicRangeColorComponentValue)
+            result.potentialEDR = Double(screen.maximumPotentialExtendedDynamicRangeColorComponentValue)
+        }
+        return result
+    }
+
+    static func listedRates(_ modes: [DesktopMode], size: PanelSize) -> [Double] {
+        Set(modes.filter {
+            $0.width == size.width && $0.height == size.height &&
+                $0.pixelsWide == size.width && $0.pixelsHigh == size.height && $0.hz.isFinite && $0.hz > 0
+        }.map(\.hz)).sorted()
+    }
+
+    var details: String {
+        var lines: [String] = []
+        func rates(_ list: [Double]) -> String { list.map(Self.formatHz).joined(separator: ", ") + " Hz" }
+        if !listed.isEmpty { lines.append("Listed at 1× · " + rates(listed)) }
+        if !timings.isEmpty, let timingWidth, let timingHeight {
+            lines.append("Panel timings at \(timingWidth) × \(timingHeight)\n" + rates(timings))
+        }
+        if let variableRange { lines.append("Variable supported · " + variableRange.text) }
+        else if let variable { lines.append(variable ? "Variable refresh supported" : "No variable refresh reported") }
+        if let screenRange { lines.append("AppKit range · " + screenRange.text) }
+        if let fixedIntervalHz { lines.append("AppKit fixed interval · \(Self.formatHz(fixedIntervalHz)) Hz") }
+        if !mirrored, let reportedHz, reportedHz > 0 {
+            lines.append("Reported mode · \(Self.formatHz(reportedHz)) Hz")
+        }
+        if let sourceHz, sourceHz > 0, let reportedHz, reportedHz > 0 {
+            lines.append("Mirror source · \(Self.formatHz(sourceHz)) Hz")
+            lines.append("macOS target reading · \(Self.formatHz(reportedHz)) Hz")
+            if abs(sourceHz - reportedHz) >= 0.2 { lines.append("Refresh rates differ") }
+        }
+        if variable == true { lines.append("Check fixed or variable mode in System Settings") }
+        let state = hdrEnabled.map { $0 ? "on" : "off" } ?? "unknown"
+        if hdrSupported == false && hdrEnabled != true { lines.append("Panel HDR unsupported") }
+        else if hdrSupported == true || hdrEnabled != nil {
+            lines.append("Panel HDR \(state)" + (hdrSupported == true ? " · supported" : ""))
+        } else { lines.append("Panel HDR unknown") }
+        if let sourceHDR {
+            lines.append(sourceHDR ? "Source HDR on" : "Source HDR off")
+            if sourceHDR && hdrEnabled == false { lines.append("Panel remains in SDR") }
+        }
+        let formats = [pq == true ? "PQ" : nil, hlg == true ? "HLG" : nil].compactMap { $0 }
+        if !formats.isEmpty { lines.append("Panel supports " + formats.joined(separator: ", ")) }
+        if let currentEDR, let potentialEDR {
+            lines.append(String(format: "Desktop EDR %.2f× · up to %.2f×", currentEDR, potentialEDR))
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
 struct PanelIdentity: Equatable {
     let id: CGDirectDisplayID
     let selector: DisplaySelector
@@ -175,11 +340,16 @@ struct PanelIdentity: Equatable {
         let largest = native.isEmpty && preferred == nil && PanelSize.framebuffer(record) == nil ? modes
             .filter { $0.pixelWidth == $0.width && $0.pixelHeight == $0.height }
             .max { ($0.width, $0.height) < ($1.width, $1.height) } : nil
-        return PanelSnapshot.capture(native: native.map { PanelSize(width: $0.pixelWidth, height: $0.pixelHeight) },
+        var snapshot = PanelSnapshot.capture(native: native.map { PanelSize(width: $0.pixelWidth, height: $0.pixelHeight) },
                                      preferred: preferred, framebuffer: PanelSize.framebuffer(record),
                                      fallback4K: fallback, hz: CGDisplayCopyDisplayMode(id)?.refreshRate,
                                      rotation: CGDisplayRotation(id), mirrored: mirrored,
                                      estimate: largest.map { PanelSize(width: $0.width, height: $0.height) })
+        if !mirrored, let size = snapshot.policy.targetSize ?? snapshot.trialSizes.first {
+            let usable = modes.filter { $0.isUsableForDesktopGUI() }.map(DesktopMode.from)
+            snapshot.directRates = PanelCapabilities.listedRates(usable, size: size)
+        }
+        return snapshot
     }
 }
 
@@ -253,11 +423,19 @@ struct PanelObservation: Equatable {
 
     // Only these typed fields may be shared. Never serialize the identity,
     // raw display dictionaries, paths, connection keys or user-defined names.
-    static func report(_ panels: [Self]) -> String {
+    static func report(_ panels: [Self], capabilities: [PanelCapabilities] = []) -> String {
         guard !panels.isEmpty else { return "No external panels detected." }
         return panels.enumerated().map { index, panel in
             let state = panel.mirrored ? "mirrored" : "unmirrored"
-            return "Display \(index + 1) · \(state)\n\(panel.snapshot.details)\n\(panel.reason)"
+            let heading = "Display \(index + 1) · \(state)"
+            if capabilities.count == panels.count {
+                let reading = capabilities[index]
+                if panel.mirrored && panel.snapshot.evidence == .unknown && !reading.timings.isEmpty {
+                    return heading + "\nIndependent mode unavailable while mirrored\n" + reading.details
+                }
+                return heading + "\n" + panel.snapshot.details + "\n" + panel.reason + "\n" + reading.details
+            }
+            return heading + "\n" + panel.snapshot.details + "\n" + panel.reason
         }.joined(separator: "\n\n")
     }
 

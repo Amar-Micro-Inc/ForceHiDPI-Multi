@@ -42,7 +42,7 @@ struct PanelPrimaries: Equatable {
 // mirroring. These optional framebuffer properties may be absent or ambiguous.
 // In that case discard the record and use public mode information where safe.
 enum PanelAttributes {
-    static func records() -> [[String: Any]] {
+    static func records(includeTimings: Bool = false) -> [[String: Any]] {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOMobileFramebufferShim"),
                                            &iterator) == KERN_SUCCESS else { return [] }
@@ -50,9 +50,15 @@ enum PanelAttributes {
         var records = [[String: Any]]()
         while case let entry = IOIteratorNext(iterator), entry != 0 {
             defer { IOObjectRelease(entry) }
-            if let attributes = IORegistryEntryCreateCFProperty(entry, "DisplayAttributes" as CFString,
+            if var attributes = IORegistryEntryCreateCFProperty(entry, "DisplayAttributes" as CFString,
                                                                kCFAllocatorDefault, 0)?.takeRetainedValue()
                 as? [String: Any] {
+                // Quartz can list synthetic mirror modes. Only diagnostics need
+                // these optional driver timings, never routine hot-plug discovery.
+                if includeTimings {
+                    attributes["TimingElements"] = IORegistryEntryCreateCFProperty(
+                        entry, "TimingElements" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+                }
                 records.append(attributes)
             }
         }

@@ -226,6 +226,7 @@ class DisplayManager {
     var nativeChoices = NativeChoices()
     var allowMissingSelections = false
     private var pairs: [MirrorPair] = []
+    private var refreshLayout: AnalysisBaseline?
     private var activeTargets: [DisplayTarget] = []
     private var directIDs = Set<CGDirectDisplayID>()
     private typealias SavedMode = (target: DisplayTarget, mode: CGDisplayMode, origin: CGPoint)
@@ -473,6 +474,7 @@ class DisplayManager {
         }
     }
 
+    static func panelSupportsHDR(_ id: CGDirectDisplayID) -> Bool? { slSupportsHDR?(id) }
     static func panelHDR(_ id: CGDirectDisplayID) -> Bool? { slIsHDR?(id) }
 
     var verifiedAnalysisLayout: Bool {
@@ -729,6 +731,7 @@ class DisplayManager {
                     printColourDiagnostics(virtualID: pair.virtualID, physicalID: pair.target.displayID)
                 }
             }
+            refreshLayout = refreshSnapshot()
             guard hybridActive || fallback || activeTargets.contains(where: { $0.requiresTrial }) else { completion(true); return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
                 guard let self, !activeTargets.isEmpty else { completion(false); return }
@@ -825,10 +828,12 @@ class DisplayManager {
         pairs = updated
         activeTargets = targets.map { $0.cachingName() }
         for pair in changes { logMirrorMode(pair) }
+        refreshLayout = refreshSnapshot()
         return allDesktopsReady
     }
 
     func deactivate() {
+        refreshLayout = nil
         pendingCache = nil
         if !removeMirrors(pairs) {
             log("warning: could not clear the mirror configuration before releasing the virtual displays")
@@ -841,6 +846,56 @@ class DisplayManager {
         hybridActive = false
         otherDisplays.removeAll()
         lastError = nil
+    }
+
+    // System Settings can change the source after activation. Accept only
+    // advertised rates at the exact same logical and backing dimensions.
+    // Never relax activation, analysis or rollback verification.
+    @MainActor
+    func observeVirtualRates() {
+        let previous = refreshLayout
+        let current = refreshSnapshot()
+        refreshLayout = current
+        for index in pairs.indices {
+            let pair = pairs[index]
+            guard pair.isMirroring, CGDisplayIsInHWMirrorSet(pair.target.displayID) != 0,
+                  CGDisplayIsActive(pair.virtualID) != 0,
+                  let next = pair.tuning.alternate(for: DesktopMode.current(pair.virtualID), target: pair.target)
+            else { continue }
+            pairs[index].tuning = next
+            logMirrorMode(pairs[index])
+            guard let previous, let current else { continue }
+            // Finish processing the screen notification before configuring Quartz.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.refreshLayout == current,
+                      self.pairs.contains(where: { $0.virtualID == pair.virtualID }),
+                      AnalysisBaseline.current() == current else { return }
+                self.restoreRefreshOrigin(pair, previous: previous, current: current)
+            }
+        }
+    }
+
+    private func refreshSnapshot() -> AnalysisBaseline? {
+        guard pairs.contains(where: { $0.tuning.advertisedRates(for: $0.target).count > 1 }) else { return nil }
+        return AnalysisBaseline.current()
+    }
+
+    private func restoreRefreshOrigin(_ pair: MirrorPair, previous: AnalysisBaseline, current: AnalysisBaseline) {
+        let id = pair.virtualID
+        guard pair.isMirroring, CGDisplayIsInHWMirrorSet(pair.target.displayID) != 0,
+              let origin = current.originBeforeRefresh(of: id, target: pair.target.displayID,
+                                                       previous: previous) else { return }
+        let moved = updateDisplayConfiguration {
+            CGConfigureDisplayOrigin($0, id, Int32(origin.x), Int32(origin.y)) == .success
+        }
+        refreshLayout = refreshSnapshot()
+        let restored = moved && pair.isMirroring && CGDisplayBounds(id).origin == origin
+        log("Restored desktop position after refresh change: \(restored)")
+        logMirrorMode(pair)
+    }
+
+    func activeTuning(for selector: DisplaySelector) -> DisplayTuning? {
+        pairs.first { $0.target.selector == selector }?.tuning
     }
 
     // MARK: - Per-display virtual settings
@@ -856,15 +911,21 @@ class DisplayManager {
         let output = pairs[index].output
         let desired: Output = output == .nativeHDR ? .nativeHDR :
             (tuning.compositeSDR ? .sdrWith16BitCompositing : .sdr)
+        defer { refreshLayout = refreshSnapshot() }
         let frame = CGDisplayBounds(pairs[index].virtualID)
-        log("Updating \(selector.logModel) only: \(tuning.scale)x, \(tuning.refresh) Hz, \(desired)")
+        log("Updating \(selector.logModel) only: \(tuning.scale)x, \(tuning.resolvedRate(for: target)) Hz, \(desired)")
 
         switch tuning.change(from: old, hdrActive: output == .nativeHDR) {
         case .preferenceOnly:
             pairs[index].tuning = tuning
             return true
         case .updateMode:
-            break
+            // A policy change can resolve to the same timing (e.g. 75 Hz
+            // to Match Starting Rate). Keep the existing, verified source intact.
+            if output == desired, old.mode(for: target) == tuning.mode(for: target) {
+                pairs[index].tuning = tuning
+                return true
+            }
         case .replaceSource:
             // maxPixelsWide/High belong to the immutable descriptor. Release only
             // this source before reusing its stable identity at a different size.
@@ -889,18 +950,21 @@ class DisplayManager {
     private func updateSource(at index: Int, tuning: DisplayTuning, output: Output) async -> Bool {
         let pair = pairs[index]
         guard pair.isMirroring, FHVirtualDisplayAvailable(output != .sdr) else { return false }
-        let mode = tuning.mode(for: pair.target)
-        let config = virtualSettings(width: UInt32(mode.width), height: UInt32(mode.height),
-                                     hz: mode.hz, output: output)
-        guard pair.virtual.apply(config) else { return false }
+        let previous = refreshSnapshot()
+        guard applyModes(to: pair.virtual, target: pair.target, tuning: tuning, output: output) else { return false }
         if pair.output == .sdrWith16BitCompositing && output != .sdrWith16BitCompositing {
             clearPQCorrection(on: pair.virtualID)
         }
         pairs[index].tuning = tuning
         pairs[index].output = output
         try? await Task.sleep(nanoseconds: 800_000_000)
-        guard pairs.indices.contains(index), pairs[index].virtualID == pair.virtualID,
-              pair.isMirroring, confirmedHDR(for: pairs[index]) else { return false }
+        guard pairs.indices.contains(index), pairs[index].virtualID == pair.virtualID else { return false }
+        guard pair.isMirroring, selectVirtualRate(pairs[index]) else { return false }
+        if let previous, let current = refreshSnapshot() {
+            restoreRefreshOrigin(pairs[index], previous: previous, current: current)
+        }
+        logMirrorMode(pairs[index])
+        guard pair.isMirroring, confirmedHDR(for: pairs[index]) else { return false }
         restoreCompositingGamma()
         return output.accepts(sourceHDR: slIsHDR?(pair.virtualID)) &&
             tuning.matches(DesktopMode.current(pair.virtualID), target: pair.target) && allDesktopsReady
@@ -1008,15 +1072,50 @@ class DisplayManager {
 
     // MARK: - Virtual display
 
-    private func virtualSettings(width: UInt32, height: UInt32, hz: Double, output: Output) -> CGVirtualDisplaySettings {
-        let settings = CGVirtualDisplaySettings()
-        settings.hiDPI = 1
-        if output == .sdr {
-            settings.modes = [CGVirtualDisplayMode(width: width, height: height, refreshRate: hz)]
-        } else {
-            settings.modes = [CGVirtualDisplayMode(width: width, height: height, refreshRate: hz, transferFunction: 1)]
+    // Quartz cannot add virtual modes. Supply all rates for the same
+    // HiDPI surface through the existing optional virtual-display API.
+    // WindowServer may remember a different rate even with our choice first.
+    private func applyModes(to display: CGVirtualDisplay, target: DisplayTarget,
+                            tuning: DisplayTuning, output: Output, single: Bool = false) -> Bool {
+        let mode = tuning.mode(for: target)
+        let width = UInt32(mode.width), height = UInt32(mode.height)
+        func apply(_ rates: [Double]) -> Bool {
+            let settings = CGVirtualDisplaySettings()
+            settings.hiDPI = 1
+            settings.modes = rates.map { hz in
+                if output == .sdr {
+                    return CGVirtualDisplayMode(width: width, height: height, refreshRate: hz)
+                }
+                return CGVirtualDisplayMode(width: width, height: height, refreshRate: hz, transferFunction: 1)
+            }
+            return display.apply(settings)
         }
-        return settings
+        let rates = tuning.advertisedRates(for: target)
+        guard !single, rates.count > 1 else { return apply([mode.hz]) }
+        log("Offering virtual rates \(rates) Hz for \(target.selector.logModel)")
+        if apply(rates) { return true }
+        log("WindowServer rejected the rate list, retrying the requested rate alone")
+        return apply([mode.hz])
+    }
+
+    // Wait for the existing source-registration delay. The synchronous
+    // mode list immediately after apply can be empty or from the last setup.
+    private func selectVirtualRate(_ pair: MirrorPair) -> Bool {
+        let target = pair.target
+        let tuning = pair.tuning
+        guard tuning.advertisedRates(for: target).count > 1 else { return true }
+        let id = pair.virtualID
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
+        let modes = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode] ?? []
+        let current = DesktopMode.current(id)
+        log("Registered virtual rates \(Set(modes.map(\.refreshRate)).sorted()) Hz, current \(String(describing: current))")
+        if tuning.matches(current, target: target) { return true }
+        if let requested = modes.first(where: { tuning.matches(DesktopMode.from($0), target: target) }),
+           updateDisplayConfiguration({ CGConfigureDisplayWithDisplayMode($0, id, requested, nil) == .success }) {
+            return true
+        }
+        log("Could not select the requested virtual rate, reverting to one mode")
+        return applyModes(to: pair.virtual, target: target, tuning: tuning, output: pair.output, single: true)
     }
 
     private func createVirtualDisplay(target: DisplayTarget, identity: VirtualDisplayIdentity, output: Output,
@@ -1065,14 +1164,12 @@ class DisplayManager {
         }
         desc.queue = DispatchQueue(label: "com.force-hidpi.vd")
 
-        let settings = virtualSettings(width: modeW, height: modeH, hz: hz, output: output)
-
         guard let vd = CGVirtualDisplay(descriptor: desc) else {
             log("error: CGVirtualDisplay creation failed")
             return nil
         }
 
-        guard vd.apply(settings) else {
+        guard applyModes(to: vd, target: target, tuning: tuning, output: output) else {
             log("error: virtual display rejected HiDPI settings")
             return nil
         }
@@ -1082,7 +1179,8 @@ class DisplayManager {
     // MARK: - Mirror
 
     private func configureMirror(_ pair: MirrorPair, origin: CGPoint? = nil) -> Bool {
-        updateDisplayConfiguration { config in
+        guard selectVirtualRate(pair) else { return false }
+        return updateDisplayConfiguration { config in
             guard CGConfigureDisplayMirrorOfDisplay(config, pair.target.displayID, pair.virtualID) == .success else {
                 return false
             }

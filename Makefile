@@ -1,4 +1,4 @@
-# Local build from v1.0.18. Official releases at https://apps.amar.com/forcehidpi-multi/
+# Local build from v1.0.20. Official releases at https://apps.amar.com/forcehidpi-multi/
 BINARY = ForceHiDPI
 APP_NAME = ForceHiDPI-Multi
 BUILD_DIR := $(HOME)/Library/Caches/ForceHiDPI/Builds/$(shell pwd -P | shasum -a 256 | cut -c1-16)
@@ -7,9 +7,9 @@ APP_SIGN_IDENTITY ?= -
 UPDATE_PUBLIC_KEY ?= wCF5xvwcajIP9MEW3PtwSxP2doI48u/Gd8lGc4A8Tr8=
 UPDATE_FEED ?= https://apps.amar.com/forcehidpi-multi/releases/appcast.xml
 CONFIGURATION = release
-CURRENT_VERSION = 1.0.18
-APP_MARKETING_VERSION = 1.0.18
-APP_BUILD_VERSION = 47
+CURRENT_VERSION = 1.0.20
+APP_MARKETING_VERSION = 1.0.20
+APP_BUILD_VERSION = 64
 
 .PHONY: app build test _bundle _compile
 app: _bundle

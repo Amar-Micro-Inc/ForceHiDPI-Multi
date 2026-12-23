@@ -19,14 +19,14 @@ final class PanelGeometryTests: XCTestCase {
             (4, 7680, 4320, 15360, 8640)
         ]
         XCTAssertEqual(DisplayTuning.scales, cases.map { $0.0 })
-        XCTAssertEqual(DisplayTuning.rates, [60, 120])
+        XCTAssertEqual(DisplayTuning.rates, [60, 75, 120])
         for (scale, w, h, pw, ph) in cases {
             for rate in DisplayTuning.rates {
                 let tuning = DisplayTuning(scale: scale, refresh: rate, compositeSDR: false)
                 XCTAssertEqual(tuning.allowsNative, scale == 2 && rate == 60)
                 for panelHz in [60.0, 59.94, 0] {
                     let target = panel(1, hz: panelHz)
-                    let expectedHz = panelHz == 59.94 ? (rate == 60 ? 59.94 : 119.88) : rate
+                    let expectedHz = panelHz == 59.94 && rate != 75 ? (rate == 60 ? 59.94 : 119.88) : rate
                     let expected = DesktopMode(width: w, height: h, pixelsWide: pw, pixelsHigh: ph, hz: expectedHz)
                     XCTAssertEqual(tuning.mode(for: target), expected)
                     XCTAssertTrue(tuning.matches(expected, target: target))

@@ -140,7 +140,7 @@ enum StartupRouting {
             let t = tuning(target)
             let enabled = choices[target.selector]
             let offered = enabled && t.allowsNative && NativeHiDPI.request(target) != nil
-            selected.append("\(target.selector)/\(target.panelSize.dimensions)/\(t.scale)/\(t.refresh)/\(t.compositeSDR)/\(enabled)/\(offered)")
+            selected.append("\(target.selector)/\(target.panelSize.dimensions)/\(t.scale)/\(t.refreshKey)/\(t.compositeSDR)/\(enabled)/\(offered)")
         }
         return key(hardware: [model, chip, build] + frames + connections, screens: screens, selected: selected)
     }

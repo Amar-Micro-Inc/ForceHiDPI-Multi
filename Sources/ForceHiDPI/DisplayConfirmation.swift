@@ -50,9 +50,8 @@ struct DisplayConfirmation {
     static func ask(restoringGroup: Bool = false, ready: @escaping @MainActor () -> Bool) -> Bool {
         guard ready() else { return false }
         let prompt = DisplayTrialPrompt(restoringGroup: restoringGroup)
-        NSApp.activate()
         prompt.centerOnPrimaryScreen()
-        prompt.window.makeKeyAndOrderFront(nil)
+        PopupPresentation.show(prompt.window, modal: true)
         defer { prompt.window.orderOut(nil) }
 
         // AppKit runs a modal event loop here. Use a monotonic deadline that
@@ -95,9 +94,6 @@ final class DisplayTrialPrompt: NSObject {
         window.setAccessibilityLabel("ForceHiDPI-Multi — " + DisplayConfirmation.changeTitle)
         window.isReleasedWhenClosed = false
         window.isMovable = false
-        window.hidesOnDeactivate = false
-        window.level = .modalPanel
-        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         guard let content = window.contentView else { return }
 
         let banner = NSBox()
@@ -194,14 +190,9 @@ final class DisplayTrialPrompt: NSObject {
         guard let visible = NSScreen.screens.first?.visibleFrame else { return }
         let width = min(max(584, visible.width - 32), 640)
         let size = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: width, height: 320)).size
-        let frame = Self.centered(size, in: visible)
+        let frame = PopupPresentation.centered(size, in: visible)
         guard window.frame != frame else { return }
         window.setFrame(frame, display: true)
-    }
-
-    nonisolated static func centered(_ size: NSSize, in visible: NSRect) -> NSRect {
-        NSRect(x: (visible.midX - size.width / 2).rounded(),
-               y: (visible.midY - size.height / 2).rounded(), width: size.width, height: size.height)
     }
 
     @objc private func accept() { NSApp.stopModal(withCode: .OK) }

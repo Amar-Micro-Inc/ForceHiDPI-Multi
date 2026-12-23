@@ -427,15 +427,14 @@ final class AppTriggerWatcher: NSObject, NSMenuDelegate {
         add(app)
     }
 
-    @objc private func browseForApp() {
+    @MainActor @objc private func browseForApp() {
         let panel = NSOpenPanel()
         panel.title = "Pause HiDPI While Running"
         panel.allowedContentTypes = [.application]
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        NSApp.activate()
-        guard panel.runModal() == .OK else { return }
+        guard PopupPresentation.choose(panel) == .OK else { return }
         panel.urls.compactMap(TriggerApp.init(url:)).forEach(add)
     }
 }

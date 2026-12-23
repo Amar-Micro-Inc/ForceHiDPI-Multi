@@ -28,9 +28,7 @@ final class ShortcutWindowController: NSWindowController, NSWindowDelegate {
 
     func show() {
         refreshFromDelegate()
-        window?.center()
-        NSApp.activate()
-        window?.makeKeyAndOrderFront(nil)
+        if let window { PopupPresentation.show(window) }
     }
 
     private func refreshFromDelegate() {

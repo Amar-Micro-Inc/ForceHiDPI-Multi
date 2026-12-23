@@ -49,7 +49,11 @@ if arguments == ["--panel-report"] {
         fputs("Could not enumerate displays.\n", stderr)
         exit(1)
     }
-    print(PanelObservation.report(panels))
+    let records = PanelAttributes.records(includeTimings: true)
+    let readings = panels.map {
+        PanelCapabilities.read($0.identity, size: $0.selectableTarget?.panelSize, records: $0.ambiguous ? [] : records)
+    }
+    print(PanelObservation.report(panels, capabilities: readings))
     exit(0)
 }
 if arguments == ["--list-displays"] {
@@ -134,6 +138,8 @@ app.run()
 
 @MainActor class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     fileprivate static let appVersion = BuildVersion.version
+    private static let runningCopy = RunningCopy.label(
+        bundle: Bundle.main.bundleURL, feed: Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String)
     private var statusItem: NSStatusItem!
     private weak var loginMenuItem: NSMenuItem?
     private var removingLegacyAgent = false
@@ -283,7 +289,7 @@ app.run()
         }
         let settings = manager.targetDisplay.flatMap { overrides[$0.selector] } ?? defaults
         return PerfProfiler.Config(active: isActive, hdr: settings.compositeSDR, scale: settings.scale,
-                                   hz: settings.refresh, panel: panel)
+                                   hz: manager.targetDisplay.map(settings.resolvedRate) ?? settings.refresh, panel: panel)
     }
 
     /// Starts or stops the sampler to match the preference. Runtime state
@@ -757,6 +763,7 @@ app.run()
         guard !isActivating else { deferredConnectionCheck = true; return }
         if settled == nil { scheduleConnectionCheck() }
         let canStart = isActive || failures.allows(onlineDisplays)
+        if isActive && trialManager == nil && analysis == nil { manager.observeVirtualRates() }
         let readings = settled ?? manager.observations()
         let inCooldown = activationCompletedAt.map { Date().timeIntervalSince($0) < 2.0 } ?? false
         // Revisit suppressed events after the cooldown, including while inactive.
@@ -1085,39 +1092,7 @@ app.run()
         else { state = requested }
         guard let button = statusItem.button else { return }
 
-        // Draw a display icon with a coloured status dot
-        let size = NSSize(width: 22, height: 16)
-        let img = NSImage(size: size, flipped: false) { rect in
-            // Draw the display SF Symbol as template
-            let symbolName = state == .failed ? "exclamationmark.triangle.fill" :
-                (state == .changed ? "display.2" : "display")
-            if let symbol = NSImage(systemSymbolName: symbolName,
-                                    accessibilityDescription: "ForceHiDPI-Multi") {
-                let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
-                let configured = symbol.withSymbolConfiguration(config) ?? symbol
-                let symbolSize = configured.size
-                let origin = NSPoint(x: (rect.width - symbolSize.width) / 2,
-                                     y: (rect.height - symbolSize.height) / 2)
-                configured.draw(at: origin, from: .zero, operation: .sourceOver, fraction: 1.0)
-            }
-
-            // Status dot in bottom-right corner
-            let dotSize: CGFloat = 6
-            let dotRect = NSRect(x: rect.width - dotSize - 1, y: 1,
-                                 width: dotSize, height: dotSize)
-            let dotColour: NSColor
-            switch state {
-            case .failed:     dotColour = .systemRed
-            case .active:     dotColour = .systemGreen
-            case .inactive:   dotColour = .systemGray
-            case .activating, .changed: dotColour = .systemOrange
-            }
-            dotColour.setFill()
-            NSBezierPath(ovalIn: dotRect).fill()
-
-            return true
-        }
-        img.isTemplate = false // Keep the coloured dot
+        let img = Self.statusImage(state)
         let status: String
         switch state {
         case .failed: status = activationFailure ?? "Activation failed"
@@ -1133,6 +1108,57 @@ app.run()
         button.title = ""
     }
 
+    private static func statusImage(_ state: IconState) -> NSImage {
+        // Template tinting would recolor the status dot too. Outline the
+        // symbol so it stays legible even when wallpaper and app appearances differ.
+        let size = NSSize(width: state == .changed ? 27 : 22, height: 18)
+        let img = NSImage(size: size, flipped: false) { rect in
+            let dark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let ink: NSColor = dark ? .white : .black
+            let edge: NSColor = dark ? .black : .white
+            let symbolName = state == .failed ? "exclamationmark.triangle.fill" :
+                (state == .changed ? "display.2" : "display")
+            if let symbol = NSImage(systemSymbolName: symbolName,
+                                    accessibilityDescription: "ForceHiDPI-Multi") {
+                let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular)
+                let configured = symbol.withSymbolConfiguration(config) ?? symbol
+                let symbolSize = configured.size
+                let origin = NSPoint(x: (rect.width - symbolSize.width) / 2,
+                                     y: (rect.height - symbolSize.height) / 2)
+                let outline = configured.withSymbolConfiguration(config.applying(.init(paletteColors: [edge]))) ?? configured
+                for offset in [NSPoint(x: -0.75, y: 0), NSPoint(x: 0.75, y: 0),
+                               NSPoint(x: 0, y: -0.75), NSPoint(x: 0, y: 0.75)] {
+                    let point = NSPoint(x: origin.x + offset.x, y: origin.y + offset.y)
+                    outline.draw(at: point, from: .zero, operation: .sourceOver, fraction: 0.9)
+                }
+                // Keep the exclamation mark distinct from the filled triangle.
+                let palette = NSImage.SymbolConfiguration(paletteColors: state == .failed ? [edge, ink] : [ink])
+                let foreground = configured.withSymbolConfiguration(config.applying(palette)) ?? configured
+                foreground.draw(at: origin, from: .zero, operation: .sourceOver, fraction: 1)
+            }
+
+            // Status dot in bottom-right corner
+            let dotSize: CGFloat = 6
+            let dotRect = NSRect(x: rect.width - dotSize - 1, y: 1,
+                                 width: dotSize, height: dotSize)
+            let dotColour: NSColor
+            switch state {
+            case .failed:     dotColour = .systemRed
+            case .active:     dotColour = .systemGreen
+            case .inactive:   dotColour = .systemGray
+            case .activating, .changed: dotColour = .systemOrange
+            }
+            edge.setFill()
+            NSBezierPath(ovalIn: dotRect.insetBy(dx: -0.75, dy: -0.75)).fill()
+            dotColour.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+
+            return true
+        }
+        img.isTemplate = false
+        return img
+    }
+
     // MARK: - Menu
 
     private func panelName(_ target: DisplayTarget) -> String {
@@ -1143,7 +1169,7 @@ app.run()
     }
 
     private func addTuningControls(to menu: NSMenu, target: DisplayTarget?) {
-        let settings = target.flatMap { overrides[$0.selector] } ?? defaults
+        let settings = target.flatMap { manager.activeTuning(for: $0.selector) ?? overrides[$0.selector] } ?? defaults
         func item(_ title: String, _ action: Selector, tag: Int = 0, checked: Bool = false) -> NSMenuItem {
             let entry = NSMenuItem(title: title, action: action, keyEquivalent: "")
             entry.target = self
@@ -1153,32 +1179,52 @@ app.run()
             entry.isEnabled = !isActivating
             return entry
         }
-        menu.addItem(item("16-bit Compositing for SDR", #selector(toggleSDR(_:)), checked: settings.compositeSDR))
-        let scale = NSMenuItem(title: "Scale Factor", action: nil, keyEquivalent: "")
-        let scales = NSMenu()
-        for value in DisplayTuning.scales {
-            var label = Self.formatScale(value)
-            if let target {
-                var preview = settings
-                preview.scale = value
-                let mode = preview.mode(for: target)
-                label += " \(mode.width)×\(mode.height)"
+        let editingNext = target != nil && !isActive
+        if !editingNext {
+            menu.addItem(item("16-bit Compositing for SDR", #selector(toggleSDR(_:)), checked: settings.compositeSDR))
+            let scale = NSMenuItem(title: "Scale Factor", action: nil, keyEquivalent: "")
+            let scales = NSMenu()
+            for value in DisplayTuning.scales {
+                var label = Self.formatScale(value)
+                if let target {
+                    var preview = settings
+                    preview.scale = value
+                    let mode = preview.mode(for: target)
+                    label += " \(mode.width)×\(mode.height)"
+                }
+                if value == 2 { label += " (standard)" }
+                scales.addItem(item(label, #selector(setScale(_:)), tag: Int(value * 100), checked: value == settings.scale))
             }
-            if value == 2 { label += " (standard)" }
-            scales.addItem(item(label, #selector(setScale(_:)), tag: Int(value * 100), checked: value == settings.scale))
+            scale.submenu = scales
+            menu.addItem(scale)
         }
-        scale.submenu = scales
-        menu.addItem(scale)
-        let refresh = NSMenuItem(title: "Refresh Rate", action: nil, keyEquivalent: "")
+        let refresh = NSMenuItem(title: "Virtual Refresh Rate", action: nil, keyEquivalent: "")
         let rates = NSMenu()
+        if let target {
+            let source = manager.physicalIDsByVirtualID.first { $0.value == target.displayID }?.key
+            let current = source.flatMap { DesktopMode.current($0)?.hz }
+            refresh.title = settings.refreshTitle(for: target, active: isActive, sourceHz: current)
+            let rate = target.snapshot.refresh.map { PanelCapabilities.formatHz($0) + " Hz" } ?? "60 Hz fallback"
+            let match = item("Match Starting Rate (\(rate))", #selector(matchDisplayRate(_:)), checked: settings.matchDisplay)
+            match.toolTip = "Use the monitor’s reported rate at activation. The virtual source runs at a fixed rate."
+            rates.addItem(match)
+            rates.addItem(.separator())
+        }
         for hz in DisplayTuning.rates {
-            let label = hz == 120 ? "120 Hz (high GPU load)" : "60 Hz (default)"
-            rates.addItem(item(label, #selector(setRefreshRate(_:)), tag: Int(hz), checked: hz == settings.refresh))
+            var label = "\(Int(hz)) Hz"
+            if hz == 60 { label += " (default)" }
+            if hz == 120 { label += " (high GPU load)" }
+            rates.addItem(item(label, #selector(setRefreshRate(_:)), tag: Int(hz), checked: !settings.matchDisplay && hz == settings.refresh))
         }
         refresh.submenu = rates
         menu.addItem(refresh)
         if let target, overrides[target.selector] != nil {
-            menu.addItem(item("Use Shared Defaults", #selector(resetTuning(_:))))
+            if editingNext && settings.refreshKey != defaults.refreshKey {
+                rates.addItem(.separator())
+                rates.addItem(item("Use Default Refresh Rate", #selector(resetRefreshRate(_:))))
+            } else if !editingNext {
+                menu.addItem(item("Use Shared Defaults", #selector(resetTuning(_:))))
+            }
         }
     }
 
@@ -1186,9 +1232,10 @@ app.run()
 
     private func addDisplayStatus(to menu: NSMenu, available: Bool, panels: [PanelObservation]) {
         menu.addItem(.sectionHeader(title: "ForceHiDPI-Multi"))
-        func status(_ title: String, _ color: NSColor) {
+        func status(_ title: String, _ color: NSColor, fallback: Bool = false) {
             let row = menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
             row.isEnabled = false
+            if fallback { NativeFallback.mark(row) }
             let dot = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)
             row.image = dot?.withSymbolConfiguration(.init(paletteColors: [color]))
         }
@@ -1220,12 +1267,12 @@ app.run()
             }
             if allVirtual { status("Using Virtual. To retry Native, choose Deactivate, then Activate.", .systemBlue) }
             for route in routes {
-                let label = route.native ? "Native HiDPI" : "Virtual HiDPI"
+                let label = DisplayRendering.label(for: route.target.displayID, route: route.native ? "Native" : "Virtual")
                 var title = "\(panelName(route.target)) — \(label)"
-                if manager.nativeChoices[route.target.selector] && !route.native {
+                let fallback = manager.nativeChoices[route.target.selector] && !route.native
+                if fallback {
                     let tuning = overrides[route.target.selector] ?? defaults
                     if !tuning.allowsNative { title += " (requires 2× at 60 Hz for native)" }
-                    else if !allVirtual { title += " (native unavailable)" }
                 }
                 if routes.count == 1 && !manager.nativeChoices[route.target.selector] {
                     let target = route.target
@@ -1235,7 +1282,7 @@ app.run()
                     let scale = settings.scale > 2 ? " \(Self.formatScale(settings.scale))" : ""
                     title += " (\(mode.width)×\(mode.height)\(depth)\(scale))"
                 }
-                status(title, route.native ? .systemGreen : .systemBlue)
+                status(title, route.native ? .systemGreen : .systemBlue, fallback: fallback)
             }
             let missing = manager.selectors.filter { selector in
                 !panels.contains { selector.matches($0.identity.selector) }
@@ -1272,7 +1319,7 @@ app.run()
         }
     }
 
-    private func displaySettingsItem() -> NSMenuItem {
+    private func displaySettingsItem(panels: [PanelObservation]) -> NSMenuItem {
         let item = NSMenuItem(title: "Display Settings", action: nil, keyEquivalent: "")
         item.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
         let settings = NSMenu()
@@ -1280,17 +1327,27 @@ app.run()
         if isActive {
             // Keep the controls under each panel name without another level of submenus.
             for target in manager.virtualTargets {
-                settings.addItem(.sectionHeader(title: panelName(target)))
+                let status = DisplayRendering.label(for: target.displayID, route: "Virtual")
+                let header = NSMenuItem.sectionHeader(title: "\(panelName(target)) — \(status)")
+                if manager.nativeChoices[target.selector] { NativeFallback.mark(header) }
+                settings.addItem(header)
                 addTuningControls(to: settings, target: target)
                 settings.addItem(.separator())
             }
-            let hdr = settings.addItem(withTitle: "HDR in Display Settings…",
-                                       action: #selector(openDisplaySettings), keyEquivalent: "")
-            hdr.target = self
         } else {
+            for target in manager.findTargets(in: panels) ?? [] where target.unit != nil && !target.sharedSelector {
+                settings.addItem(.sectionHeader(title: manager.displayNames.label(for: target)))
+                addTuningControls(to: settings, target: target)
+                settings.addItem(.separator())
+            }
             settings.addItem(.sectionHeader(title: "Virtual Display Defaults"))
             addTuningControls(to: settings, target: nil)
+            settings.addItem(.separator())
         }
+        let physical = settings.addItem(withTitle: "Monitor Refresh Rate and HDR in System Settings…",
+                                        action: #selector(openDisplaySettings), keyEquivalent: "")
+        physical.target = self
+        physical.toolTip = "Deactivate HiDPI first if macOS hides the monitor’s fixed and variable options."
         return item
     }
 
@@ -1371,7 +1428,7 @@ app.run()
         }
 
         menu.addItem(.separator())
-        menu.addItem(displaySettingsItem())
+        menu.addItem(displaySettingsItem(panels: panels))
 
         // Brightness slider (only shown when the DDC service has been matched)
         if isActive && brightness.isAvailable {
@@ -1439,9 +1496,12 @@ app.run()
         menu.addItem(.separator())
 
         let version = "\(Self.appVersion) (\(BuildVersion.build))"
-        let about = NSMenuItem(title: "About ForceHiDPI-Multi \(version)", action: #selector(showAbout), keyEquivalent: "")
+        let about = NSMenuItem(title: "About ForceHiDPI-Multi \(version) — \(Self.runningCopy)",
+                               action: #selector(showAbout), keyEquivalent: "")
+        let path = Self.isBundledApp ? Bundle.main.bundleURL.path : CommandLine.arguments[0]
+        about.toolTip = path
         if let upstream = Bundle.main.object(forInfoDictionaryKey: "ForceHiDPIUpstreamVersion") as? String {
-            about.toolTip = "Version \(version) • Developed by Jacques Amar at Amar Micro Inc.\nBased on Force HiDPI \(upstream) by Sam McLeod"
+            about.toolTip = "\(path)\nVersion \(version) • Developed by Jacques Amar at Amar Micro Inc.\nBased on Force HiDPI \(upstream) by Sam McLeod"
         }
         about.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
         about.target = self
@@ -1575,15 +1635,22 @@ app.run()
             }
             let manual = panel.map { $0.requiresTrial } ?? false
             var mode = "Offline"
+            var nativeFallback = false
             var detail = selector.description
             if let panel {
                 let id = panel.displayID
                 let source = sources.first { $0.value == id }?.key
-                if let source, CGDisplayMirrorsDisplay(id) == source || CGDisplayPrimaryDisplay(id) == source { mode = "Virtual HiDPI" }
-                else if NativeHiDPI.isDirect(panel) { mode = "Native HiDPI" }
-                else if CGDisplayIsInMirrorSet(id) != 0 { mode = "Mirrored" }
-                else { mode = "Direct" }
-                if let current = DesktopMode.current(source ?? id) {
+                let virtual = source.flatMap { candidate in
+                    CGDisplayMirrorsDisplay(id) == candidate || CGDisplayPrimaryDisplay(id) == candidate ? candidate : nil
+                }
+                let route: String
+                if virtual != nil { route = "Virtual" }
+                else if NativeHiDPI.isDirect(panel) { route = "Native" }
+                else if CGDisplayIsInMirrorSet(id) != 0 { route = "Mirrored" }
+                else { route = "Direct" }
+                mode = DisplayRendering.label(for: virtual ?? id, route: route)
+                nativeFallback = virtual != nil && manager.nativeChoices[selector]
+                if let current = DesktopMode.current(virtual ?? id) {
                     let hz = current.hz > 0 ? String(format: " · %.2f Hz", current.hz) : ""
                     detail = "\(current.width) × \(current.height)\(hz)\n\(current.pixelsWide) × \(current.pixelsHigh) backing\n" + detail
                 }
@@ -1602,7 +1669,8 @@ app.run()
                                   tuning: overrides[selector] ?? defaults,
                                   use: (firstLaunch && !manual) || selected.contains(selector) || automatic == selector,
                                   custom: manager.displayNames[selector] ?? "",
-                                  native: manual && !selected.contains(selector) ? false : manager.nativeChoices[selector])
+                                  native: manual && !selected.contains(selector) ? false : manager.nativeChoices[selector],
+                                  nativeFallback: nativeFallback, panel: panel)
         }
         let hardware = StartupRouting.analysisKey(panels: panels, connections: connections, sources: Set(sources.keys))
         let primary = panels.first { $0.displayID == main }?.selector.description ?? String(main)
@@ -1622,7 +1690,8 @@ app.run()
             } else {
                 reason = CGDisplayIsBuiltin(id) != 0 ? "Built-in display" : "Unavailable"
             }
-            group.otherDisplays.append((name + (id == main ? " • Main" : ""), reason))
+            let status = DisplayRendering.label(for: id, route: "macOS")
+            group.otherDisplays.append((name + (id == main ? " • Main" : ""), status + "\n" + reason))
         }
         return group
     }
@@ -1710,7 +1779,7 @@ app.run()
     }
 
     private func confirmAnalysis(_ draft: DisplayGroup) {
-        guard !isActivating, let controller = management, let window = controller.window else { return }
+        guard !isActivating, let controller = management, controller.window != nil else { return }
         let panels = draft.connectedSelection
         guard !panels.isEmpty else { return }
         let included = Set(panels.map(\.selector))
@@ -1726,14 +1795,12 @@ app.run()
         alert.informativeText = """
         Your screens will go dark and come back on several times. Windows, Spaces and HDR may change. Save your work first.
 
-        Multi will test Native and Virtual combinations on managed displays using your current scale and refresh settings, then try to restore the starting layout. Displays set to macOS are excluded. You can stop between tests. Nothing is applied permanently.
+        Multi will read physical refresh and HDR capabilities before testing Native and Virtual combinations on managed displays using your current scale and refresh settings, then try to restore the starting layout. Displays set to macOS are excluded. You can stop between tests. Nothing is applied permanently.
         """
         alert.addButton(withTitle: "Begin Analysis")
         alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn, let self else { return }
-            Task { @MainActor in await self.analyze(session, configuration: draft.configuration) }
-        }
+        guard alert.presentInFront() == .alertFirstButtonReturn else { return }
+        Task { @MainActor in await self.analyze(session, configuration: draft.configuration) }
     }
 
     private func analyze(_ session: AnalysisSession, configuration: String) async {
@@ -2209,7 +2276,24 @@ app.run()
     }
 
     @objc private func setRefreshRate(_ sender: NSMenuItem) {
-        editTuning(sender, title: "refresh rate") { $0.refresh = Double(sender.tag) }
+        editTuning(sender, title: "refresh rate") {
+            $0.matchDisplay = false
+            $0.refresh = Double(sender.tag)
+        }
+    }
+
+    @objc private func matchDisplayRate(_ sender: NSMenuItem) {
+        editTuning(sender, title: "refresh rate") {
+            $0.matchDisplay = true
+            $0.refresh = 60
+        }
+    }
+
+    @objc private func resetRefreshRate(_ sender: NSMenuItem) {
+        editTuning(sender, title: "refresh rate") {
+            $0.matchDisplay = false
+            $0.refresh = defaults.refresh
+        }
     }
 
     @objc private func resetTuning(_ sender: NSMenuItem) {
@@ -2220,19 +2304,48 @@ app.run()
                             edit: (inout DisplayTuning) -> Void) {
         guard !isActivating else { return }
         let selector = (sender.representedObject as? String).flatMap { DisplaySelector($0) }
-        guard isActive == (selector != nil) else { return }
-        let old = selector.flatMap { overrides[$0] } ?? defaults
+        let active = isActive
+        let target: DisplayTarget?
+        if let selector {
+            let candidates = active ? manager.virtualTargets : (manager.findTargets() ?? [])
+            guard let panel = candidates.first(where: { $0.selector == selector }),
+                  active || (panel.unit != nil && !panel.sharedSelector) else { return }
+            target = panel
+        } else {
+            guard !active, sender.representedObject == nil else { return }
+            target = nil
+        }
+        let old = selector.flatMap { manager.activeTuning(for: $0) ?? overrides[$0] } ?? defaults
         var next = old
         edit(&next)
         guard next != old || reset else { return }
-        if next.refresh != old.refresh && next.refresh > 60 && !confirmHighRefreshRate(next.refresh) { return }
-        guard let selector else {
+        if next.refreshKey != old.refreshKey {
+            if next.matchDisplay {
+                guard let target, confirmHighRefreshRate(next.resolvedRate(for: target), matching: true) else { return }
+            } else if next.refresh > 60 && !confirmHighRefreshRate(next.refresh) { return }
+        }
+        guard active == isActive, !isActivating, !quitAfterRestore else { return }
+        guard let selector, let target else {
             defaults = next
             savePrefs()
             rebuildMenu()
             return
         }
-        guard let target = manager.virtualTargets.first(where: { $0.selector == selector }) else { return }
+        if !active {
+            // Editing a saved preference never approves a new physical timing.
+            // Activation still goes through the normal reversible trial.
+            guard manager.findTargets()?.contains(where: { $0.identity == target.identity }) == true,
+                  (try? preferences.trialState()?.pending == nil) == true else {
+                trialNotice = "Review the display setup before changing its saved rate."
+                rebuildMenu()
+                return
+            }
+            overrides[selector] = next == defaults ? nil : next
+            savePrefs()
+            management?.refresh(displayGroup())
+            rebuildMenu()
+            return
+        }
         changeDisplaySetting(title, resizing: next.scale != old.scale ? target.displayID : nil) {
             guard await self.manager.changeTuning(next, for: selector) else { return false }
             var settings = self.overrides
@@ -2259,13 +2372,16 @@ app.run()
     /// The mirror path composites the full backing surface every frame.
     /// Raising the refresh rate can increase WindowServer GPU load.
     /// Make the user opt in.
-    private func confirmHighRefreshRate(_ hz: Double) -> Bool {
+    private func confirmHighRefreshRate(_ hz: Double, matching: Bool = false) -> Bool {
         let alert = NSAlert()
-        alert.messageText = "Switch to \(Int(hz)) Hz?"
-        alert.informativeText = "This changes the virtual desktop’s refresh rate and can increase GPU load. " +
-            "A 60 Hz physical panel still outputs 60 Hz."
+        let rate = PanelCapabilities.formatHz(hz) + " Hz"
+        alert.messageText = matching ? "Use the starting rate at each activation?" : "Switch to \(rate)?"
+        let explanation = matching
+            ? "The virtual desktop will use a fixed rate (currently \(rate)), even with variable refresh. If the rate is unknown, Multi uses 60 Hz. "
+            : "The monitor’s refresh rate is controlled separately by macOS. "
+        alert.informativeText = explanation + "Higher virtual rates can increase GPU load."
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Use \(Int(hz)) Hz")
+        alert.addButton(withTitle: matching ? "Match Starting Rate" : "Use \(rate)")
         alert.addButton(withTitle: "Cancel")
         return alert.presentInFront() == .alertFirstButtonReturn
     }
@@ -2516,7 +2632,6 @@ app.run()
     }
 
     @objc private func showAbout() {
-        NSApp.activate()
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
         paragraph.paragraphSpacing = 2
@@ -2533,7 +2648,7 @@ app.run()
         // Match the standard About panel’s compact typography even when the
         // small system font is larger than the panel’s own title.
         credits.append(NSAttributedString(
-            string: "Developed by Jacques Amar\nBased on Force HiDPI by Sam McLeod",
+            string: "\(Self.runningCopy)\nDeveloped by Jacques Amar\nBased on Force HiDPI by Sam McLeod",
             attributes: [.font: NSFont.systemFont(ofSize: min(NSFont.smallSystemFontSize, 13)),
                          .foregroundColor: NSColor.labelColor]))
         credits.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: credits.length))
@@ -2546,7 +2661,7 @@ app.run()
         if let icon = Bundle.main.image(forResource: "ForceHiDPI-Multi.icns") {
             options[.applicationIcon] = icon
         }
-        NSApp.orderFrontStandardAboutPanel(options: options)
+        PopupPresentation.showAbout(options: options)
     }
 
     @objc private func showLicense(_ sender: NSMenuItem) {
@@ -2573,15 +2688,6 @@ app.run()
     }
 }
 
-
-extension NSAlert {
-    @discardableResult
-    func presentInFront() -> NSApplication.ModalResponse {
-        NSApp.activate()
-        window.makeKeyAndOrderFront(nil)
-        return runModal()
-    }
-}
 
 #if SPARKLE
 extension AppDelegate: SPUUpdaterDelegate {
@@ -2648,7 +2754,8 @@ private extension AppDelegate {
         let approved = eligible(awake, choices: manager.nativeChoices)
         let changed = awake.filter { candidate in !approved.contains(where: { $0.identity == candidate.identity }) }
         if let target = changed.first {
-            trialNotice = "\(manager.displayNames.label(for: target)) needs review in Manage Displays."
+            let timing = target.snapshot.refresh.map { " at " + PanelCapabilities.formatHz($0) + " Hz" } ?? ""
+            trialNotice = "Review the new setup for \(manager.displayNames.label(for: target))\(timing) in Manage Displays."
         } else if failedJoin == nil {
             trialNotice = nil
         }
@@ -2767,7 +2874,7 @@ private extension AppDelegate {
             return
         }
         let alert = NSAlert()
-        alert.messageText = "ForceHiDPI-Multi — Try these display settings?"
+        alert.messageText = "Try this display setup?"
         if monitorChanged {
             let notice = NSTextField(labelWithString: DisplayConfirmation.changeTitle)
             notice.textColor = .systemOrange
@@ -2779,10 +2886,13 @@ private extension AppDelegate {
             let tuning = settings[target.selector] ?? defaults
             let mode = tuning.mode(for: target)
             let route = choices[target.selector] && tuning.allowsNative ? "Native with virtual fallback" : "Virtual"
-            return "\(names.label(for: target)) · \(route)\n\(target.snapshot.details)\n" +
-                "\(mode.width) × \(mode.height) desktop · \(mode.pixelsWide) × \(mode.pixelsHigh) backing at \(String(format: "%.2f", mode.hz)) Hz"
+            return "\(names.label(for: target)) · \(route)\n" +
+                "Panel · \(target.snapshot.evidence.description) · \(target.snapshot.rotation.formatted())°\n" +
+                tuning.trialRates(for: target) + "\n" +
+                "\(mode.width) × \(mode.height) desktop · \(mode.pixelsWide) × \(mode.pixelsHigh) backing"
         }.joined(separator: "\n\n") +
-            "\n\nReported sizes can differ. Motion may be uneven if refresh rates differ. " +
+            "\n\nMulti asks before saving a new setup, including a different starting rate. " +
+            "macOS may change the monitor’s mode when mirroring starts. " +
             "Screens may go dark briefly. Choose Keep within 30 seconds to save."
         alert.addButton(withTitle: "Try Settings")
         alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"

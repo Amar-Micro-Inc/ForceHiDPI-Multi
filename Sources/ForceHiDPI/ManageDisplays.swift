@@ -1,5 +1,47 @@
 import AppKit
 
+// Measure the desktop apps draw on. A panel's native-mode eligibility
+// also checks refresh rate and workspace size, neither of which defines HiDPI.
+enum DisplayRendering {
+    static func label(for id: CGDirectDisplayID, route: String) -> String {
+        let mirror = CGDisplayMirrorsDisplay(id)
+        let desktop = mirror == kCGNullDirectDisplay ? id : mirror
+        let screen = NSScreen.screens.first {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == desktop
+        }
+        return label(route: route, scale: screen?.backingScaleFactor)
+    }
+
+    static func label(route: String, scale: CGFloat?) -> String {
+        guard let scale, scale > 0 else { return route + " (scale unknown)" }
+        let density = scale > 1 ? "HiDPI " : ""
+        return "\(route) \(density)\(scale.formatted())×"
+    }
+}
+
+enum NativeFallback {
+    static let explanation = "Native HiDPI is unavailable with the current setup. Virtual HiDPI is active."
+
+    static func marked(_ title: String, multiline: Bool = false) -> NSAttributedString {
+        let font = multiline ? NSFont.systemFont(ofSize: 13) : NSFont.menuFont(ofSize: 0)
+        let result = NSMutableAttributedString(string: title + (multiline ? "\n" : "  "), attributes: [.font: font])
+        result.append(NSAttributedString(string: "*", attributes: [
+            .foregroundColor: NSColor.systemRed,
+            .font: NSFont.boldSystemFont(ofSize: font.pointSize)
+        ]))
+        result.append(NSAttributedString(string: " Native unavailable", attributes: [.font: font]))
+        return result
+    }
+
+    static func mark(_ item: NSMenuItem) {
+        let markedTitle = marked(item.title)
+        item.title = markedTitle.string
+        item.attributedTitle = markedTitle
+        item.toolTip = explanation
+        item.setAccessibilityLabel(markedTitle.string + ". " + explanation)
+    }
+}
+
 enum DisplayPreference: Int, CaseIterable {
     case native, virtual, macOS
 
@@ -9,6 +51,86 @@ enum DisplayPreference: Int, CaseIterable {
         case .virtual: return "Virtual"
         case .macOS: return "macOS"
         }
+    }
+}
+
+// NSSegmentedControl has one selection tint. For a fallback, separate
+// AppKit buttons let us mark the requested and running routes independently.
+final class DisplayPreferenceControl: NSStackView {
+    private let segments = NSSegmentedControl(labels: DisplayPreference.allCases.map(\.label),
+                                              trackingMode: .selectOne, target: nil, action: nil)
+    private var buttons: [NSButton] = []
+    var onChange: (() -> Void)?
+    var isEnabled = true {
+        didSet {
+            segments.isEnabled = isEnabled
+            for button in buttons { button.isEnabled = isEnabled }
+        }
+    }
+
+    // Apply reads this choice, never the blue checkmark on the active route.
+    var choice: DisplayPreference {
+        get { DisplayPreference(rawValue: segments.selectedSegment) ?? .macOS }
+        set {
+            segments.selectedSegment = newValue.rawValue
+            let showFallback = !buttons.isEmpty && newValue == .native
+            segments.isHidden = showFallback
+            for button in buttons { button.isHidden = !showFallback }
+        }
+    }
+
+    init(_ value: DisplayPreference, title: String, fallback: Bool = false, allowsNative: Bool = true) {
+        super.init(frame: .zero)
+        orientation = .horizontal
+        spacing = 4
+        alignment = .centerY
+        segments.target = self
+        segments.action = #selector(selected)
+        segments.font = .systemFont(ofSize: 13)
+        segments.setAccessibilityLabel("Display management for " + title)
+        segments.setToolTip(allowsNative ? "Prefer native HiDPI with virtual fallback" :
+                            "Uses virtual HiDPI until you select 2× at 60 Hz", forSegment: 0)
+        segments.setToolTip("Always use a virtual desktop", forSegment: 1)
+        segments.setToolTip("Leave this display to macOS", forSegment: 2)
+        for index in 0..<segments.segmentCount { segments.setWidth(74, forSegment: index) }
+        addArrangedSubview(segments)
+        if fallback {
+            for option in DisplayPreference.allCases {
+                let button = NSButton(title: option.label, target: self, action: #selector(selected))
+                button.tag = option.rawValue
+                button.bezelStyle = .push
+                button.font = .systemFont(ofSize: 13)
+                let hint: String
+                switch option {
+                case .native:
+                    button.bezelColor = .systemOrange
+                    button.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
+                    hint = allowsNative ? "Native unavailable. Deactivate, then activate to retry." :
+                        "Native requires 2× at 60 Hz."
+                case .virtual:
+                    button.bezelColor = .systemBlue
+                    button.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)
+                    hint = "Virtual is active. Select to always use Virtual."
+                case .macOS:
+                    hint = "Leave this display to macOS."
+                }
+                if button.image != nil { button.imagePosition = .imageLeading }
+                button.toolTip = hint
+                button.setAccessibilityLabel(title + ", " + hint)
+                buttons.append(button)
+                addArrangedSubview(button)
+            }
+        }
+        choice = value
+    }
+
+    required init?(coder: NSCoder) { fatalError("Display preferences are created programmatically") }
+
+    @objc private func selected(_ sender: NSControl) {
+        let index = sender === segments ? segments.selectedSegment : sender.tag
+        guard let option = DisplayPreference(rawValue: index) else { return }
+        choice = option
+        onChange?()
     }
 }
 
@@ -23,6 +145,9 @@ struct ManagedDisplay {
     var use: Bool
     var custom: String
     var native: Bool
+    // Snapshot the applied preference separately from unsaved control edits.
+    var nativeFallback = false
+    var panel: DisplayTarget?
 
     // Preserve the previous routing preference while this panel is unmanaged.
     var preference: DisplayPreference {
@@ -69,7 +194,7 @@ struct DisplayGroup {
 
     var analysisKey: String {
         let settings = connectedSelection.map {
-            "\($0.selector)/\($0.main)/\($0.tuning.scale)/\($0.tuning.refresh)/\($0.tuning.compositeSDR)"
+            "\($0.selector)/\($0.main)/\($0.tuning.scale)/\($0.tuning.refreshKey)/\($0.tuning.compositeSDR)"
         }
         return StartupRouting.digest(([configuration] + settings).joined(separator: "|"))
     }
@@ -89,6 +214,7 @@ struct DisplayGroup {
 final class ManageDisplaysWindow: NSWindowController, NSWindowDelegate {
     private var draft: DisplayGroup
     private var report: DisplayAnalysis?
+    private var analysisLabels: [DisplaySelector: NSTextField] = [:]
     private var busy = false
     private var grid = NSGridView()
     private let scroll = NSScrollView()
@@ -101,7 +227,7 @@ final class ManageDisplaysWindow: NSWindowController, NSWindowDelegate {
     private let apply = NSButton(title: "Apply", target: nil, action: nil)
     private let cancel = NSButton(title: "Cancel", target: nil, action: nil)
     private let layouts = NSPopUpButton(frame: .zero, pullsDown: false)
-    private var controls: [(name: NSTextField, preference: NSSegmentedControl)] = []
+    private var controls: [(name: NSTextField, preference: DisplayPreferenceControl)] = []
     var onAnalyze: ((DisplayGroup) -> Void)?
     var onStop: (() -> Void)?
     var onApply: ((DisplayGroup) -> Bool)?
@@ -114,10 +240,10 @@ final class ManageDisplaysWindow: NSWindowController, NSWindowDelegate {
                               backing: .buffered, defer: false)
         super.init(window: window)
         window.title = "Manage Displays"
+        PopupPresentation.configure(window)
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.contentMinSize = NSSize(width: 845, height: 490)
-        window.center()
         configure(window.contentView!)
         window.contentView?.layoutSubtreeIfNeeded()
         reloadRows()
@@ -127,9 +253,9 @@ final class ManageDisplaysWindow: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { fatalError("Manage Displays is created programmatically") }
 
     func present() {
-        NSApp.activate()
-        showWindow(nil)
-        window?.makeKeyAndOrderFront(nil)
+        guard let window else { return }
+        scroll.documentView?.scroll(.zero)
+        PopupPresentation.show(window)
     }
 
     private func label(_ text: String, heading: Bool = false) -> NSTextField {
@@ -224,22 +350,11 @@ final class ManageDisplaysWindow: NSWindowController, NSWindowDelegate {
         scroll.documentView?.setFrameSize(NSSize(width: width + 24, height: max(size.height, grid.frame.height + 24)))
     }
 
-    private func preferenceControl(_ value: DisplayPreference, title: String) -> NSSegmentedControl {
-        let control = NSSegmentedControl(labels: DisplayPreference.allCases.map(\.label),
-                                         trackingMode: .selectOne, target: self, action: #selector(changeSelection))
-        control.font = .systemFont(ofSize: 13)
-        control.selectedSegment = value.rawValue
-        control.setAccessibilityLabel("Display management for " + title)
-        control.setToolTip("Prefer native HiDPI with virtual fallback", forSegment: 0)
-        control.setToolTip("Always use a virtual desktop", forSegment: 1)
-        control.setToolTip("Leave this display to macOS", forSegment: 2)
-        for index in 0..<control.segmentCount { control.setWidth(74, forSegment: index) }
-        return control
-    }
-
     private func reloadRows() {
         changeNotice.isHidden = !draft.monitorChanged
         controls.removeAll()
+        analysisLabels.removeAll()
+        let records = detail.state == .on ? PanelAttributes.records(includeTimings: true) : []
         // AppKit cannot remove rows containing merged informational cells.
         grid.removeFromSuperview()
         grid = NSGridView(frame: NSRect(x: 12, y: 12, width: max(770, scroll.contentSize.width - 28), height: 120))
@@ -250,7 +365,10 @@ final class ManageDisplaysWindow: NSWindowController, NSWindowDelegate {
         scroll.documentView?.addSubview(grid)
         let headers = ["Monitor", "Custom name", "Current mode", "Display management"]
         grid.addRow(with: headers.map { label($0, heading: true) })
-        for (i, row) in draft.rows.enumerated() {
+        // Keep controls in saved order for edits and analysis. Only the grid
+        // puts connected displays ahead of saved displays from other desks.
+        var nextConnected = 1
+        for row in draft.rows {
             let title = row.name + (row.main ? " • Main" : "")
             let name = NSTextField(string: row.custom)
             name.placeholderString = "Name"
@@ -260,33 +378,57 @@ final class ManageDisplaysWindow: NSWindowController, NSWindowDelegate {
             name.cell?.isScrollable = true
             name.cell?.wraps = false
             name.setAccessibilityLabel("Custom name for " + title)
-            let preference = preferenceControl(row.preference, title: title)
-            if !row.tuning.allowsNative {
-                preference.setToolTip("Uses virtual HiDPI until you select 2× at 60 Hz", forSegment: 0)
+            let preference = DisplayPreferenceControl(row.preference, title: title,
+                                                      fallback: row.nativeFallback, allowsNative: row.tuning.allowsNative)
+            preference.onChange = { [weak self] in self?.changeSelection() }
+            let mode = label(row.connected ? row.mode : "Saved · Offline")
+            mode.maximumNumberOfLines = 0
+            mode.lineBreakMode = .byWordWrapping
+            mode.preferredMaxLayoutWidth = 126
+            if row.nativeFallback {
+                mode.attributedStringValue = NativeFallback.marked(row.mode, multiline: true)
+                mode.toolTip = NativeFallback.explanation
+                mode.setAccessibilityLabel(row.mode + ". " + NativeFallback.explanation)
             }
-            let mode = label(row.mode)
             let monitor = label(title)
             if !row.connected {
                 monitor.textColor = .disabledControlTextColor
                 mode.textColor = .disabledControlTextColor
-                name.placeholderString = "Offline"
+                name.placeholderString = "—"
             }
             let column = NSStackView(views: [monitor])
             column.orientation = .vertical
             column.alignment = .leading
             column.spacing = 3
             if detail.state == .on {
-                let info = label(row.detail)
+                var text = row.detail
+                if let panel = row.panel {
+                    let live = PanelCapabilities.read(panel.identity, size: panel.panelSize, records: records)
+                    text += "\n\nCurrent readings\n" + live.details
+                }
+                let info = label(text)
                 info.textColor = row.connected ? .secondaryLabelColor : .disabledControlTextColor
                 info.font = .systemFont(ofSize: 12)
                 column.addArrangedSubview(info)
                 info.maximumNumberOfLines = 0
-                info.lineBreakMode = .byCharWrapping
+                info.lineBreakMode = .byWordWrapping
                 info.preferredMaxLayoutWidth = 210
+                if row.connected {
+                    let saved = label("")
+                    saved.font = info.font
+                    saved.textColor = .secondaryLabelColor
+                    saved.maximumNumberOfLines = 0
+                    saved.lineBreakMode = .byWordWrapping
+                    saved.preferredMaxLayoutWidth = 210
+                    column.addArrangedSubview(saved)
+                    analysisLabels[row.selector] = saved
+                }
             }
             controls.append((name, preference))
-            grid.addRow(with: [column, name, mode, preference])
-            grid.cell(atColumnIndex: 1, rowIndex: i + 1).xPlacement = .fill
+            let position = row.connected ? nextConnected : grid.numberOfRows
+            grid.insertRow(at: position, with: [column, name, mode, preference])
+            grid.cell(atColumnIndex: 1, rowIndex: position).xPlacement = .fill
+            if row.connected { nextConnected += 1 }
         }
         func informationalRow(_ title: String, reason: String) {
             let text = label(reason)
@@ -296,9 +438,10 @@ final class ManageDisplaysWindow: NSWindowController, NSWindowDelegate {
             text.font = .systemFont(ofSize: 12)
             text.textColor = .secondaryLabelColor
             let empty = NSGridCell.emptyContentView
-            let preference = preferenceControl(.macOS, title: title)
+            let preference = DisplayPreferenceControl(.macOS, title: title)
             preference.isEnabled = false
-            let row = grid.addRow(with: [label(title), text, empty, preference])
+            let row = grid.insertRow(at: nextConnected, with: [label(title), text, empty, preference])
+            nextConnected += 1
             row.mergeCells(in: NSRange(location: 1, length: 2))
         }
         for other in draft.otherDisplays { informationalRow(other.name, reason: other.reason) }
@@ -314,9 +457,7 @@ final class ManageDisplaysWindow: NSWindowController, NSWindowDelegate {
 
     private func readDraft() {
         for (i, row) in controls.enumerated() where draft.rows[i].connected {
-            if let choice = DisplayPreference(rawValue: row.preference.selectedSegment) {
-                draft.rows[i].preference = choice
-            }
+            draft.rows[i].preference = row.preference.choice
             draft.rows[i].custom = row.name.stringValue
         }
     }
@@ -350,6 +491,7 @@ final class ManageDisplaysWindow: NSWindowController, NSWindowDelegate {
     private func updateReport() {
         let panels = draft.connectedSelection
         report = DisplayAnalysis.load(key: draft.analysisKey, count: panels.count)
+        updateAnalysisDetails()
         layouts.removeAllItems()
         layouts.addItem(withTitle: "Review verified combinations…")
         layouts.isHidden = report?.best == nil
@@ -357,9 +499,13 @@ final class ManageDisplaysWindow: NSWindowController, NSWindowDelegate {
             let date = report.date.formatted(date: .abbreviated, time: .shortened)
             if let best = report.best {
                 summary.stringValue = "Best verified: \(best.count) native + \(panels.count - best.count) virtual   ·   \(report.tested) layouts tested   ·   \(date)"
+                let names = panels.map { $0.custom.isEmpty ? $0.name : $0.custom }
+                let eligible = panels.indices.filter { panels[$0].tuning.allowsNative }
+                for line in report.nativeFindings(names: names, eligible: eligible) {
+                    summary.stringValue += "\n" + line
+                }
                 for (index, layout) in report.verified.enumerated() {
-                    let names = layout.map { panels[$0].custom.isEmpty ? panels[$0].name : panels[$0].custom }
-                    let title = names.isEmpty ? "All virtual" : "Native: " + names.joined(separator: ", ")
+                    let title = layout.isEmpty ? "All virtual" : "Native: " + layout.map { names[$0] }.joined(separator: ", ")
                     layouts.addItem(withTitle: "\(index + 1). " + title)
                 }
             } else { summary.stringValue = "No stable layout verified. Last analysis: \(date)" }
@@ -376,10 +522,25 @@ final class ManageDisplaysWindow: NSWindowController, NSWindowDelegate {
         enableControls()
     }
 
+    private func updateAnalysisDetails() {
+        guard !analysisLabels.isEmpty else { return }
+        for field in analysisLabels.values { field.isHidden = true }
+        let panels = draft.connectedSelection
+        if let readings = report?.beforeTrials, readings.count == panels.count {
+            for (panel, reading) in zip(panels, readings) {
+                guard let field = analysisLabels[panel.selector] else { continue }
+                field.stringValue = "Last analysis before trials\n" + reading.details
+                field.isHidden = false
+            }
+        }
+        sizeGrid()
+    }
+
     @objc private func toggleDetails(_ sender: NSButton) {
         readDraft()
         detail.state = sender.state
         reloadRows()
+        updateAnalysisDetails()
     }
     @objc private func changeSelection() { readDraft(); draft.previewingLayout = false; updateReport() }
     @objc private func updateNames() {
@@ -393,7 +554,7 @@ final class ManageDisplaysWindow: NSWindowController, NSWindowDelegate {
         guard let report, report.verified.indices.contains(index) else { return }
         readDraft()
         draft.recommend(report, index: index)
-        for i in controls.indices { controls[i].preference.selectedSegment = draft.rows[i].preference.rawValue }
+        for i in controls.indices { controls[i].preference.choice = draft.rows[i].preference }
         layouts.selectItem(at: index + 1)
         note.stringValue = "Review the display preferences above. Apply to switch displays."
     }
@@ -414,6 +575,7 @@ final class ManageDisplaysWindow: NSWindowController, NSWindowDelegate {
         busy = false
         cancel.isEnabled = true
         if let group { refresh(group) } else { updateReport() }
+        scroll.documentView?.scroll(.zero)
         note.stringValue = message
     }
 

@@ -8,8 +8,35 @@ struct DisplayAnalysis: Codable, Equatable {
     let count: Int
     let tested: Int
     let verified: [[Int]]
+    // Optional so reports from earlier versions still load. Same order as group.
+    var beforeTrials: [PanelCapabilities]?
 
     var best: [Int]? { verified.first }
+
+    // Only settled layouts count. A panel missing from the best combination
+    // may still work natively in a different one, even with the same settings.
+    func nativeFindings(names: [String], eligible: [Int]) -> [String] {
+        guard best != nil, names.count == count else { return [] }
+        let plans = Self.plans(eligible: eligible)
+        guard plans.count == tested else { return ["Reanalyze to check Native availability."] }
+        let requested = Set(plans.joined())
+        let native = Set(verified.joined())
+        let unavailable = names.indices.filter { requested.contains($0) && !native.contains($0) }
+        let skipped = names.indices.filter { !requested.contains($0) }
+        var lines: [String] = []
+        if !unavailable.isEmpty {
+            let displays = unavailable.map { names[$0] }.joined(separator: ", ")
+            lines.append("Native unavailable in tested layouts — " + displays)
+        }
+        if native.count > 1 && !verified.contains(where: { $0.count == native.count }) {
+            lines.append("Native only in separate layouts — "
+                         + names.indices.filter { native.contains($0) }.map { names[$0] }.joined(separator: ", "))
+        }
+        if !skipped.isEmpty {
+            lines.append("Native not tested (requires 2× at 60 Hz) — " + skipped.map { names[$0] }.joined(separator: ", "))
+        }
+        return lines
+    }
 
     static func ranked(_ observations: [[Int]], main: Int?) -> [[Int]] {
         Set(observations.map { $0.sorted() }).sorted { a, b in
@@ -72,6 +99,27 @@ struct AnalysisBaseline: Equatable {
         let mirror: CGDirectDisplayID
     }
     let screens: [CGDirectDisplayID: Screen]
+
+    // A timing change can move the virtual source and its passive mirror.
+    // Leave Arrange, reconnections and simultaneous desktop changes alone.
+    func originBeforeRefresh(of source: CGDirectDisplayID, target: CGDirectDisplayID,
+                             previous: Self) -> CGPoint? {
+        guard screens.keys == previous.screens.keys,
+              let old = previous.screens[source], let now = screens[source],
+              now.active, !now.main, now.mirror == 0, screens[target]?.mirror == source,
+              old.mode.hz != now.mode.hz, old.bounds.origin != now.bounds.origin else { return nil }
+        for (id, screen) in screens {
+            guard let before = previous.screens[id], before.uuid == screen.uuid,
+                  before.active == screen.active, before.main == screen.main, before.mirror == screen.mirror,
+                  before.bounds.size == screen.bounds.size, before.mode.size == screen.mode.size,
+                  before.mode.pixelsWide == screen.mode.pixelsWide,
+                  before.mode.pixelsHigh == screen.mode.pixelsHigh else { return nil }
+            if id != source && id != target {
+                guard before == screen, !screen.active || !screen.bounds.intersects(old.bounds) else { return nil }
+            }
+        }
+        return old.bounds.origin
+    }
 
     // A trial may change selected screens and add its own virtual sources.
     // Everything else must remain usable and the selected desktops distinct.
@@ -145,6 +193,10 @@ final class AnalysisSession {
             AnalysisBaseline.current() == baseline &&
                 DisplayTarget.sameConfiguration(trial.findTargets() ?? [], targets)
         }
+        // Sample once on the physical desktops before the first layout changes
+        // their available modes. No individual timing or HDR switches are tried.
+        let records = PanelAttributes.records(includeTimings: true)
+        let readings = targets.map { PanelCapabilities.read($0.identity, size: $0.panelSize, records: records) }
         let selected = Set(targets.map(\.displayID))
         let deadline = ContinuousClock.now.advanced(by: DisplayAnalysis.timeout(for: plans.count))
         let observations = try await Self.sweep(plans, cancelled: { self.cancelled },
@@ -172,7 +224,7 @@ final class AnalysisSession {
             if !unchanged() { await Self.settle() }
         })
         return DisplayAnalysis(key: key, date: Date(), count: group.count, tested: plans.count,
-                               verified: DisplayAnalysis.ranked(observations, main: main))
+                               verified: DisplayAnalysis.ranked(observations, main: main), beforeTrials: readings)
     }
 
     // Always tear down a trial before honoring Stop or accepting a result.

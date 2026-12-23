@@ -304,3 +304,59 @@ final class PanelDiscoveryTests: XCTestCase {
         XCTAssertNil(PanelSize.preferredTiming(data()))
     }
 }
+
+extension PanelDiscoveryTests {
+    func testPhysicalRatesExcludeSyntheticInterlacedAndOtherResolutions() throws {
+        let size = PanelSize(width: 2560, height: 1440)
+        func timing(_ hz: Int, virtual: Bool = false, interlaced: Bool = false, width: Int = 2560) -> [String: Any] {
+            ["IsVirtual": virtual, "IsInterlaced": interlaced,
+             "HorizontalAttributes": ["Active": width],
+             "VerticalAttributes": ["Active": 1440, "PreciseSyncRate": UInt32(hz), "SyncRate": UInt32(75 << 16)]]
+        }
+        let record: [String: Any] = [
+            "SupportsVariableRefreshRate": true, "MinimumVariableRefreshRate": UInt32(48 << 16),
+            "MaximumVariableRefreshRate": UInt32(75 << 16), "ProductName": "Private monitor",
+            "TimingElements": [timing(4913294), timing(3928919), timing(4913294), timing(0),
+                               timing(30 << 16, interlaced: true), timing(90 << 16, virtual: true),
+                               timing(120 << 16, width: 1920)]]
+        let reading = PanelCapabilities.decode(record, size: size)
+        XCTAssertEqual(reading.timings, [3928919.0 / 65536, 4913294.0 / 65536])
+        XCTAssertEqual(reading.variableRange, PanelCapabilities.RangeHz(48, 75))
+        XCTAssertNil(reading.screenRange)
+        let report = DisplayAnalysis(key: "test", date: Date(timeIntervalSince1970: 10), count: 1, tested: 1,
+                                     verified: [[]], beforeTrials: [reading])
+        let data = try JSONEncoder().encode(report)
+        XCTAssertEqual(try JSONDecoder().decode(DisplayAnalysis.self, from: data), report)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("Private monitor"))
+        var legacy = report
+        legacy.beforeTrials = nil
+        XCTAssertEqual(try JSONDecoder().decode(DisplayAnalysis.self, from: JSONEncoder().encode(legacy)), legacy)
+    }
+
+    func testRangeRequiresSupportAndSaneBounds() {
+        var record: [String: Any] = ["SupportsVariableRefreshRate": false, "SupportsPQEOTF": true,
+                                     "MinimumVariableRefreshRate": UInt32(40 << 16),
+                                     "MaximumVariableRefreshRate": UInt32(60 << 16)]
+        let lg = PanelCapabilities.decode(record, size: nil)
+        XCTAssertNil(lg.variableRange)
+        XCTAssertEqual(lg.pq, true)
+        XCTAssertNil(lg.hdrEnabled)
+        XCTAssertNil(lg.hdrSupported)
+        record["SupportsVariableRefreshRate"] = true
+        for bad in [0, 60, 70] {
+            record["MinimumVariableRefreshRate"] = UInt32(bad << 16)
+            XCTAssertNil(PanelCapabilities.decode(record, size: nil).variableRange)
+        }
+        XCTAssertNil(PanelCapabilities.RangeHz(0, 60))
+        XCTAssertNil(PanelCapabilities.RangeHz(60, .infinity))
+        XCTAssertNil(PanelCapabilities.decode(nil, size: nil).variable)
+    }
+
+    func testListedRatesAreDistinctOneToOneModes() {
+        func mode(_ hz: Double, _ scale: Int = 1, width: Int = 3840) -> DesktopMode {
+            DesktopMode(width: width, height: 2160, pixelsWide: width * scale, pixelsHigh: 2160 * scale, hz: hz)
+        }
+        let modes = [mode(75), mode(60), mode(75), mode(50, 2), mode(0), mode(.nan), mode(30, width: 1920)]
+        XCTAssertEqual(PanelCapabilities.listedRates(modes, size: .uhd4K), [60, 75])
+    }
+}
