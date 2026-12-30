@@ -484,6 +484,7 @@ class DisplayManager {
     /// Keep selection order independent of which panels need mirrors.
     func activate(defaults: DisplayTuning, overrides: [DisplaySelector: DisplayTuning], trial: [DisplayTarget]? = nil,
                   approval: TrialConfiguration? = nil, intent: StartupRouting.Intent,
+                  returningHDR: [DisplaySelector: Bool] = [:],
                   completion: @escaping (Bool) -> Void) {
         lastError = nil
         pendingCache = nil
@@ -547,6 +548,12 @@ class DisplayManager {
         for target in targets where CGDisplayIsOnline(target.displayID) != 0 &&
             CGDisplayIsAsleep(target.displayID) == 0 {
             initialHDR[target.displayID] = slIsHDR?(target.displayID)
+            // macOS can forget HDR for a monitor that left and came back,
+            // especially on another port. Treat that like a reset during setup.
+            if let saved = returningHDR[target.selector], initialHDR[target.displayID] != nil,
+               target.unit != nil, !target.sharedSelector, slSupportsHDR?(target.displayID) == true {
+                initialHDR[target.displayID] = saved
+            }
         }
         let eligible = targets.filter { nativeChoices[$0.selector] && tuning($0).allowsNative }
         let key = eligible.isEmpty || intent == .analysis ? nil :
@@ -892,6 +899,33 @@ class DisplayManager {
         let restored = moved && pair.isMirroring && CGDisplayBounds(id).origin == origin
         log("Restored desktop position after refresh change: \(restored)")
         logMirrorMode(pair)
+    }
+
+    // MARK: - Arrangement
+
+    /// Every desktop macOS draws, keyed by the physical panel behind it.
+    func desktops() -> [(id: CGDirectDisplayID, screen: DisplayMemory.Screen)]? {
+        guard let active = NativeHiDPI.Inventory.current()?.active else { return nil }
+        let sources = physicalIDsByVirtualID
+        return active.map { id in
+            (id, DisplayMemory.Screen(key: WindowPlacement.physicalKey(for: sources[id] ?? id), frame: CGDisplayBounds(id)))
+        }
+    }
+
+    /// Move desktops back to a saved arrangement. Call only after every
+    /// mirror is verified, never in the transaction that creates a mirror set.
+    func arrange(_ origins: [String: CGPoint]) -> Bool {
+        guard allDesktopsReady, let desktops = desktops(),
+              desktops.allSatisfy({ origins[$0.screen.key] != nil }) else { return false }
+        let moved = updateDisplayConfiguration { config in
+            desktops.allSatisfy { desktop in
+                guard let origin = origins[desktop.screen.key] else { return false }
+                return CGConfigureDisplayOrigin(config, desktop.id, Int32(origin.x), Int32(origin.y)) == .success
+            }
+        }
+        refreshLayout = refreshSnapshot()
+        log("Restored saved arrangement for \(desktops.count) desktops: \(moved)")
+        return moved && allDesktopsReady
     }
 
     func activeTuning(for selector: DisplaySelector) -> DisplayTuning? {

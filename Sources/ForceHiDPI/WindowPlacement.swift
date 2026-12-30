@@ -46,7 +46,7 @@ struct WindowPlacement {
         }
     }
 
-    private struct WindowID: Hashable {
+    struct WindowID: Hashable {
         let pid: pid_t
         let appLaunchDate: Date
         let windowID: CGWindowID
@@ -98,9 +98,52 @@ struct WindowPlacement {
         }
     }
 
-    private struct Window {
+    struct Window {
         let id: WindowID
         let position: Position
+    }
+
+    /// Windows that macOS moved off a display that went away. When the display
+    /// returns, send back only the windows still where macOS left them.
+    struct Memory {
+        private var panels = Set<String>()
+        /// Where every window was at the last settled sample.
+        private(set) var windows: [WindowID: Position] = [:]
+        private var away: [WindowID: (home: Position, landed: Position)] = [:]
+        private var candidate: Set<String>?
+
+        /// Displays re-enumerate in steps. A changed set must repeat once before it counts.
+        var needsConfirmation: Bool { candidate != nil }
+
+        /// Feed one settled sample. Returns the windows to send home.
+        mutating func observe(panels live: Set<String>, windows now: [WindowID: Position]) -> [WindowID: Position] {
+            guard !panels.isEmpty, live != panels else {
+                candidate = nil
+                panels = live
+                windows = now
+                return [:]
+            }
+            guard candidate == live else {
+                candidate = live
+                return [:]
+            }
+            candidate = nil
+            for (id, was) in windows where !live.contains(was.physicalKey) {
+                guard let landed = now[id] else { continue }
+                // Moved on again from where macOS left it: keep the first home.
+                // Placed there by the user: that place is its home now.
+                let home = away[id].flatMap { was.matches($0.landed) ? $0.home : nil } ?? was
+                away[id] = (home, landed)
+            }
+            var returning: [WindowID: Position] = [:]
+            for (id, entry) in away where live.contains(entry.home.physicalKey) {
+                away[id] = nil
+                if now[id]?.matches(entry.landed) == true { returning[id] = entry.home }
+            }
+            panels = live
+            windows = now
+            return returning
+        }
     }
 
     private static let logger = Logger(subsystem: "com.amar.forcehidpi-multi", category: "WindowPlacement")
@@ -120,7 +163,27 @@ struct WindowPlacement {
         return unsafeBitCast(symbol, to: GetWindowID.self)
     }()
 
-    private let windows: [Window]
+    let windows: [Window]
+
+    var positions: [WindowID: Position] {
+        Dictionary(windows.map { ($0.id, $0.position) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    init(windows: [Window]) { self.windows = windows }
+
+    init(_ positions: [WindowID: Position]) {
+        windows = positions.map { Window(id: $0.key, position: $0.value) }
+    }
+
+    /// The physical panels that currently have a desktop. Nil while a virtual
+    /// desktop is unpublished or two desktops cannot be told apart.
+    static func panels(physicalIDsByVirtualID: [CGDirectDisplayID: CGDirectDisplayID]) -> Set<String>? {
+        let desktops = currentDesktops(physicalIDsByVirtualID: physicalIDsByVirtualID)
+        let keys = Set(desktops.map(\.physicalKey))
+        guard !desktops.isEmpty, keys.count == desktops.count,
+              Set(physicalIDsByVirtualID.keys).isSubset(of: Set(desktops.map(\.id))) else { return nil }
+        return keys
+    }
 
     static var isAllowed: Bool { AXIsProcessTrusted() }
 

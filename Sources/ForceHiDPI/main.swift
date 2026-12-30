@@ -270,6 +270,13 @@ app.run()
     private var pendingWindowRestore: DispatchWorkItem?
     private var physicalRestoreTimer: Timer?
     private var quitAfterRestore = false
+    private var displayMemory = DisplayMemory()
+    private var windowMemory = WindowPlacement.Memory()
+    private var memoryTimer: Timer?
+    /// Managed panels that dropped out. Their saved HDR applies when they return.
+    private var departed = Set<DisplaySelector>()
+    private var screenLocked = false
+    private var lastDisplayChangeAt: Date?
     private var _brightnessUpCombo: HotKey.Combo = defaultBrightnessUp
     private var _brightnessDownCombo: HotKey.Combo = defaultBrightnessDown
 
@@ -324,6 +331,7 @@ app.run()
         }
         let dict = preferences.load()
         monitorNames = preferences.monitorNames()
+        displayMemory = preferences.displayMemory()
         manager.displayNames = DisplayNames(dict["displayNames"] as? [String: String] ?? [:])
         if let values = dict["displaySelection"] as? [String] {
             let selection = values.compactMap { DisplaySelector($0) }
@@ -532,8 +540,102 @@ app.run()
         for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
             lockObservers.append(DistributedNotificationCenter.default().addObserver(
                 forName: Notification.Name(name), object: nil, queue: .main
-            ) { [weak self] _ in MainActor.assumeIsolated { self?.handlePowerEvent() } })
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.screenLocked = name == "com.apple.screenIsLocked"
+                    self?.handlePowerEvent()
+                }
+            })
         }
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.observeSteadyState() }
+        }
+        timer.tolerance = 1
+        memoryTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    // MARK: - Display memory
+
+    /// Sample only what the user can see and nothing is changing. A locked or
+    /// sleeping screen keeps the last sample, so a monitor that leaves in the
+    /// meantime is compared with what was on it before.
+    private func observeSteadyState() {
+        guard !quitAfterRestore, !isActivating, !screenLocked, pendingStartup == nil,
+              pendingWindowRestore == nil, physicalRestoreTimer == nil, trialManager == nil, analysis == nil,
+              activationCompletedAt.map({ Date().timeIntervalSince($0) >= 2 }) ?? true,
+              CGDisplayIsAsleep(CGMainDisplayID()) == 0 else { return }
+        let quiet = lastDisplayChangeAt.map { Date().timeIntervalSince($0) } ?? .infinity
+        guard quiet >= 2 else { return }
+        if isActive {
+            guard targetLossStartedAt == nil, pendingRebind == nil, manager.allDesktopsReady else { return }
+            // A selected monitor that is connected but not yet managed is about
+            // to be joined. Where macOS parks it meanwhile is not the user's
+            // arrangement, and its windows are about to move again.
+            let joining = isJoining
+            if !joining { rememberDisplays() }
+            guard !joining || quiet >= Self.targetLossGraceAfterWake else { return }
+        }
+        rememberWindows()
+    }
+
+    private func rememberDisplays() {
+        var memory = displayMemory
+        if let desktops = manager.desktops() { memory.remember(desktops.map(\.screen)) }
+        for target in manager.routes.map(\.target) where !target.sharedSelector &&
+            CGDisplayIsAsleep(target.displayID) == 0 {
+            if let enabled = DisplayManager.panelHDR(target.displayID) {
+                memory.rememberHDR(enabled, for: target.selector)
+            }
+        }
+        saveDisplayMemory(memory)
+    }
+
+    private func saveDisplayMemory(_ memory: DisplayMemory) {
+        guard memory != displayMemory else { return }
+        displayMemory = memory
+        if !preferences.saveDisplayMemory(memory) {
+            NSLog("ForceHiDPI-Multi could not save the display arrangement")
+        }
+    }
+
+    /// The arrangement last used with exactly these monitors. The mirrors
+    /// are already verified, so this is its own transaction.
+    private func restoreArrangement() {
+        guard let screens = manager.desktops()?.map(\.screen),
+              let origins = displayMemory.origins(for: screens), !manager.arrange(origins) else { return }
+        // Never repeat an arrangement that macOS did not accept.
+        var memory = displayMemory
+        memory.forget(screens)
+        saveDisplayMemory(memory)
+    }
+
+    private func rememberWindows() {
+        guard preserveWindowPositions else { windowMemory = .init(); return }
+        let mapping = manager.physicalIDsByVirtualID
+        guard let panels = WindowPlacement.panels(physicalIDsByVirtualID: mapping) else { return }
+        let windows = WindowPlacement.capture(physicalIDsByVirtualID: mapping, reportCapture: false)
+        let returning = windowMemory.observe(panels: panels, windows: windows?.positions ?? [:])
+        if !returning.isEmpty {
+            WindowPlacement.report("Returning \(returning.count) window(s) to a reconnected display")
+            restoreWindowPositions(WindowPlacement(returning))
+        }
+        if windowMemory.needsConfirmation {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.observeSteadyState() }
+        }
+    }
+
+    /// A selected monitor is connected but Multi has not taken it over yet.
+    private var isJoining: Bool {
+        let managed = Set(manager.routes.map(\.target.selector))
+        return (PanelIdentity.online() ?? []).contains { panel in
+            !managed.contains(panel.selector) && manager.selectors.contains { $0.matches(panel.selector) }
+        }
+    }
+
+    private func noteDepartedPanels() {
+        let online = Set((PanelIdentity.online() ?? []).map(\.selector))
+        departed.formUnion(manager.routes.map(\.target.selector).filter { !online.contains($0) })
     }
 
     private func watchForBundleRemoval() {
@@ -639,6 +741,7 @@ app.run()
         pendingStartup?.cancel()
         pendingNativeReassessment?.cancel()
         pendingConnectionCheck?.cancel()
+        memoryTimer?.invalidate()
         profiler?.stop()
         trialManager?.deactivate()
         manager.deactivate()
@@ -760,6 +863,7 @@ app.run()
         // Ignore display reconfigurations we triggered ourselves (deactivate/activate cycle).
         // resetStatusItem during our own cycle crashes AppKit (menu is still on the call stack).
         guard !quitAfterRestore else { return }
+        lastDisplayChangeAt = Date()
         guard !isActivating else { deferredConnectionCheck = true; return }
         if settled == nil { scheduleConnectionCheck() }
         let canStart = isActive || failures.allows(onlineDisplays)
@@ -1057,6 +1161,7 @@ app.run()
         cancelTargetLoss()
         isActive = false
         appTriggers.noteTeardown()
+        noteDepartedPanels()
         manager.deactivate()
         invalidateBrightness()
         showInactiveStatus()
@@ -2066,8 +2171,10 @@ app.run()
         let windowPositions = snapshot ?? captureWindowPositions()
         setStatusIcon(.activating)
         rebuildMenu()
+        // A manual Activate takes HDR from System Settings as it is now.
         manager.activate(defaults: defaults, overrides: overrides, approval: activationApproval,
-                         intent: manual ? .manual : .automatic) { [weak self] success in
+                         intent: manual ? .manual : .automatic,
+                         returningHDR: manual ? [:] : displayMemory.savedHDR(for: departed)) { [weak self] success in
             guard let self else { return }
             self.failures.record(success: success, online: startingDisplays ?? self.onlineDisplays ?? [],
                                  automatic: automatic)
@@ -2135,6 +2242,8 @@ app.run()
         isActivating = false
         isActive = success
         if success {
+            departed.subtract(manager.routes.map(\.target.selector))
+            restoreArrangement()
             verifyRecoveryAfterSettling()
             scheduleNativeReassessment()
             scheduleColourRematch()
@@ -2433,12 +2542,18 @@ app.run()
             previousDesktop = configuration(manager.routes.map(\.target), choices: manager.nativeChoices, settings: overrides)
         }
         cancelTargetLoss()
+        // While a returning monitor waits to be joined, macOS makes it the
+        // main display and windows land on the wrong panels. Restore from the
+        // last settled sample instead of that interim placement.
+        let settled = automatic && isJoining ? windowMemory.windows : [:]
         isActivating = true
-        let windowPositions = captureWindowPositions()
+        var windowPositions = captureWindowPositions()
+        if windowPositions != nil, !settled.isEmpty { windowPositions = WindowPlacement(settled) }
         setStatusIcon(.activating)
         rebuildMenu()
         appTriggers.noteTeardown()
         invalidateBrightness()
+        noteDepartedPanels()
         manager.deactivate()
         isActive = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in

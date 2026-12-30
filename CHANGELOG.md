@@ -4,6 +4,14 @@ This file lists the official releases of ForceHiDPI-Multi published as
 source in this repository. Signed downloads are available at
 [apps.amar.com/forcehidpi-multi](https://apps.amar.com/forcehidpi-multi/).
 
+## 1.1.0 (build 71) — 2026-12-30
+
+### Added
+
+- Remember the display arrangement for each combination of connected monitors and restore it on activation.
+- Restore a virtual monitor’s last HDR setting when it reconnects, including on another port.
+- Return windows to a reconnected monitor unless you moved them in the meantime.
+
 ## 1.0.20 (build 64) — 2026-12-23
 
 ### Added
